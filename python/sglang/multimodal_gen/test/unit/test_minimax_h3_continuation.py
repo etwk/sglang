@@ -132,8 +132,12 @@ def test_latent_guide_sits_on_the_first_positions_of_the_target():
     # the channel-major audio rows
     assert torch.equal(g[guide], g[target[: guide.numel()]])
     for channel in range(2):
-        guide_rows = guide_audio[channel * guide_audio_t : (channel + 1) * guide_audio_t]
-        target_rows = target_audio[channel * audio_t : channel * audio_t + guide_audio_t]
+        guide_rows = guide_audio[
+            channel * guide_audio_t : (channel + 1) * guide_audio_t
+        ]
+        target_rows = target_audio[
+            channel * audio_t : channel * audio_t + guide_audio_t
+        ]
         assert torch.equal(g[guide_rows], g[target_rows])
 
 
@@ -201,7 +205,9 @@ def test_audio_latents_pack_into_the_rows_the_dit_unpacks():
     audio = torch.randn(2, 32, 36)
     rows = minimax_h3_pack_audio_latent(audio)
     assert torch.equal(rows[:36], audio[0].T) and torch.equal(rows[36:], audio[1].T)
-    assert torch.equal(minimax_h3_unpack_audio_tokens(rows, audio_t=72, audio_channel=2), audio)
+    assert torch.equal(
+        minimax_h3_unpack_audio_tokens(rows, audio_t=72, audio_channel=2), audio
+    )
 
 
 # ---- latents files -------------------------------------------------------------
@@ -210,7 +216,9 @@ def test_audio_latents_pack_into_the_rows_the_dit_unpacks():
 def _clip(start: int, frames: int, h: int = 4, w: int = 6, seed: int = 0):
     gen = torch.Generator().manual_seed(seed)
     video = torch.randn(1, 24, minimax_h3_video_latent_t(frames), h, w, generator=gen)
-    audio = torch.randn(2, 32, minimax_h3_audio_latent_span(start, frames), generator=gen)
+    audio = torch.randn(
+        2, 32, minimax_h3_audio_latent_span(start, frames), generator=gen
+    )
     return video, audio
 
 
@@ -226,7 +234,9 @@ def test_a_chain_continues_each_clip_from_its_own_tail(tmp_path):
     first = tmp_path / "first.safetensors"
     video, audio = _save(first, 0, 243)
     request = {"latents": str(first), "overlap_frames": 22}
-    resolved = minimax_h3_resolve_continuation(request, frame_count=141, width=96, height=64)
+    resolved = minimax_h3_resolve_continuation(
+        request, frame_count=141, width=96, height=64
+    )
     assert resolved["start_frame"] == 221
     tail_video, tail_audio = minimax_h3_load_continuation_tail(resolved)
     assert torch.equal(tail_video, video[:, :, -7:])
@@ -286,7 +296,10 @@ def test_a_source_replaced_after_admission_is_refused(tmp_path):
     path = tmp_path / "clip.safetensors"
     _save(path, 0, 243)
     resolved = minimax_h3_resolve_continuation(
-        {"latents": str(path), "overlap_frames": 22}, frame_count=141, width=96, height=64
+        {"latents": str(path), "overlap_frames": 22},
+        frame_count=141,
+        width=96,
+        height=64,
     )
     path.unlink()
     _save(path, 221, 243)
@@ -331,7 +344,10 @@ def test_a_file_without_the_format_tag_is_not_read(tmp_path):
     )
     with pytest.raises(ValueError, match="is not a minimax_h3.latents/v1 file"):
         minimax_h3_resolve_continuation(
-            {"latents": str(path), "overlap_frames": 22}, frame_count=141, width=96, height=64
+            {"latents": str(path), "overlap_frames": 22},
+            frame_count=141,
+            width=96,
+            height=64,
         )
 
 
@@ -411,7 +427,10 @@ def test_continuation_reaches_the_plan():
         continuation={"latents": "/clips/a.safetensors", "overlap_frames": 22},
     )
     plan = minimax_h3_resolve_plan(canonical)
-    assert plan.continuation == {"latents": "/clips/a.safetensors", "overlap_frames": 22}
+    assert plan.continuation == {
+        "latents": "/clips/a.safetensors",
+        "overlap_frames": 22,
+    }
 
 
 @pytest.mark.parametrize(
@@ -434,7 +453,9 @@ def test_continuation_reaches_the_plan():
         ),
     ],
 )
-def test_continuation_requests_are_checked_at_entry(task, conditions, continuation, message):
+def test_continuation_requests_are_checked_at_entry(
+    task, conditions, continuation, message
+):
     with pytest.raises(ValueError, match=message):
         minimax_h3_validate_canonical_request(
             task=task,
@@ -466,7 +487,10 @@ def test_the_video_api_forwards_both_fields():
         request, request_model_kwargs(request, MiniMaxH3SamplingParams, "video")
     )
     assert {key: lowered[key] for key in fields} == fields
-    form = {"continuation": json.dumps(continuation), "save_latents": fields["save_latents"]}
+    form = {
+        "continuation": json.dumps(continuation),
+        "save_latents": fields["save_latents"],
+    }
     assert form_model_kwargs(form, MiniMaxH3SamplingParams, "video") == fields
 
 
@@ -589,7 +613,11 @@ def test_the_window_is_conditioned_on_the_tail_and_decoded_from_it():
         assert torch.equal(audio_in, minimax_h3_pack_audio_latent(guide_audio))
 
     denoising._publish_full_loop_outputs(
-        ctx, batch=batch, positive=positive, video_rows=video_rows, audio_rows=audio_rows
+        ctx,
+        batch=batch,
+        positive=positive,
+        video_rows=video_rows,
+        audio_rows=audio_rows,
     )
     assert batch.latents.shape == (1, 24, latent_t, latent_h, latent_w)
     assert batch.audio_latents.shape == (2, 32, audio_t)
