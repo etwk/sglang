@@ -29,6 +29,23 @@ def minimax_h3_audio_latent_t(duration_seconds: float) -> int:
     return int(round(float(duration_seconds) * 40.0))
 
 
+def minimax_h3_audio_latent_boundary(frame: int) -> int:
+    """The 40 Hz audio latent nearest to 24 fps frame boundary ``frame``.
+
+    ``round(frame * 5 / 3)`` in integers: the fraction is 0, 1/3 or 2/3, so it
+    never ties. Windows of one timeline take their audio between two such
+    boundaries, so their lengths add up to the whole with no rounding drift.
+    """
+    return (5 * int(frame) + 1) // 3
+
+
+def minimax_h3_audio_latent_span(start_frame: int, frame_count: int) -> int:
+    """Audio latents covering frames ``[start_frame, start_frame + frame_count)``."""
+    return minimax_h3_audio_latent_boundary(
+        start_frame + frame_count
+    ) - minimax_h3_audio_latent_boundary(start_frame)
+
+
 def minimax_h3_time_shift_sigmas(
     *,
     num_steps: int = 50,

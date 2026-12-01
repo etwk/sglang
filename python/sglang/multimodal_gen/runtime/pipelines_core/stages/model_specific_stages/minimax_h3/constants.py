@@ -19,7 +19,8 @@ MINIMAX_H3_KEYFRAME_COND_ROWS_EXTRA_KEY = "minimax_h3_keyframe_cond_rows"
 # also carries "full" for AdaLN preparation without extra denoising steps.
 MINIMAX_H3_SIGMAS_EXTRA_KEY = "minimax_h3_sigmas"
 # Direct denoise state: {"initial_video_rows", "initial_audio_rows",
-#   "latent_t", "latent_h", "latent_w", "audio_t"}
+#   "latent_t", "latent_h", "latent_w", "audio_t"}; a continuation adds the
+#   source's clean tail as "guide_video" [1,24,T,H,W] and "guide_audio" [2,32,A]
 MINIMAX_H3_DENOISE_STATE_EXTRA_KEY = "minimax_h3_denoise_state"
 # DWD releases: the last step's pixel-head features of the generated video rows,
 # then the frames the pixel head decodes from them (ImageNet-normalized

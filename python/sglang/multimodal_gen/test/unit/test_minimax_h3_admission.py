@@ -669,6 +669,7 @@ def test_prequeue_forwards_reference_resize_mode_and_target_canvas(
             "frame_count": 124,
         },
         task="ref2va",
+        continuation=None,
     )
     batch = SimpleNamespace(extra={}, sampling_params=sampling_params)
     resolved_reference_shape = {

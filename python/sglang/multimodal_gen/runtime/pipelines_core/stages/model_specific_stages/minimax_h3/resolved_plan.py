@@ -82,6 +82,9 @@ class MiniMaxH3ResolvedPlan(msgspec.Struct, frozen=True):
     shape: dict
     condition_mask: dict
     output_modality: str = "video"
+    # The request's continuation (continuation.py); pre-queue admission adds
+    # the window's start frame and the source facts it was checked against.
+    continuation: dict | None = None
 
 
 def _parse_aspect_ratio(value: str) -> tuple[int, int]:
@@ -307,6 +310,7 @@ def minimax_h3_resolve_plan(canonical: Mapping[str, Any]) -> MiniMaxH3ResolvedPl
         "seed",
         "flow_shift",
         "audio_flow_shift",
+        "continuation",
     }
     for key in ("schema", "task", "prompt", "conditions", "target"):
         if key not in canonical:
@@ -464,6 +468,11 @@ def minimax_h3_resolve_plan(canonical: Mapping[str, Any]) -> MiniMaxH3ResolvedPl
         shape=shape,
         condition_mask=condition_mask,
         output_modality=profile.output_modality,
+        continuation=(
+            dict(canonical["continuation"])
+            if canonical.get("continuation") is not None
+            else None
+        ),
     )
 
 

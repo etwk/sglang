@@ -243,7 +243,7 @@ def _imgvid_condition_shapes(
             kind = str(block["kind"])
             if kind == "image":
                 shapes.append((1, int(block["latent_h"]), int(block["latent_w"])))
-            elif kind in {"video", "video_audio"}:
+            elif kind in {"video", "video_audio", "latent_guide"}:
                 shapes.append(
                     (
                         int(block["latent_t"]),
@@ -809,6 +809,11 @@ class MiniMaxH3DenoisingStage(DenoisingStage):
         )
 
         ctx = _resolve_full_loop_context(batch)
+        if ctx.guide is not None and getattr(self, "dwd_output", False):
+            raise ValueError(
+                "MiniMax H3 DWD releases decode pixels inside the DiT, so they "
+                "cannot decode a continuation from its source's latents"
+            )
 
         if not (
             current_platform.is_cuda()
@@ -894,7 +899,8 @@ class MiniMaxH3DenoisingStage(DenoisingStage):
             build_vsa_h3_step_metadata = _maybe_prepare_vsa_h3_step_metadata(
                 model=model,
                 packed=packed,
-                is_ref2va=ctx.is_ref2va,
+                # a latent guide also packs as a block, described the same way
+                is_ref2va=ctx.condition_blocks is not None,
                 latent_shape=(ctx.latent_t, ctx.latent_h, ctx.latent_w),
                 server_args=server_args,
                 device=device,
@@ -1371,12 +1377,18 @@ class _FullLoopContext:
         "latent_h",
         "latent_w",
         "audio_t",
-        "ref2va_positive_blocks",
+        # Ref2VA references and any latent guide, in packed order; set, the
+        # request takes the block layout.
+        "condition_blocks",
         "cond_rows",
         "audio_ref_rows",
         "include_cond",
         "keyframe_frame_indices",
         "keyframe_frame_count",
+        # A continuation's clean source tail, (video [1,24,T,H,W], audio
+        # [2,32,A]), and where the window starts on the source's timeline.
+        "guide",
+        "timeline_start_frame",
     )
 
     def __init__(self) -> None:
@@ -1384,6 +1396,7 @@ class _FullLoopContext:
             setattr(self, name, None)
         self.is_ref2va = False
         self.include_cond = False
+        self.timeline_start_frame = 0
 
 
 def _resolve_full_loop_context(batch: Req) -> _FullLoopContext:
@@ -1421,6 +1434,9 @@ def _resolve_full_loop_context(batch: Req) -> _FullLoopContext:
     ctx.latent_h = int(ctx.state["latent_h"])
     ctx.latent_w = int(ctx.state["latent_w"])
     ctx.audio_t = int(ctx.state["audio_t"])
+    if ctx.plan is not None and ctx.plan.continuation is not None:
+        ctx.guide = (ctx.state["guide_video"], ctx.state["guide_audio"])
+        ctx.timeline_start_frame = int(ctx.plan.continuation["start_frame"])
     return ctx
 
 
@@ -1438,7 +1454,7 @@ def _assemble_condition_rows(ctx: _FullLoopContext) -> None:
                 "ref2va reference extras require a resolved plan; "
                 "plan-less ref2va requests are unsupported"
             )
-        ctx.ref2va_positive_blocks, ref_rows, ctx.audio_ref_rows = (
+        ctx.condition_blocks, ref_rows, ctx.audio_ref_rows = (
             _ref2va_ordered_blocks_and_rows(
                 plan=ctx.plan,
                 ref_image=ctx.ref_image,
@@ -1462,6 +1478,44 @@ def _assemble_condition_rows(ctx: _FullLoopContext) -> None:
         raw_indices = ctx.keyframe.get("semantic_frame_indices")
         ctx.keyframe_frame_indices = [int(v) for v in raw_indices]
         ctx.keyframe_frame_count = int(ctx.keyframe["frame_count"])
+    if ctx.guide is not None:
+        _append_latent_guide(ctx)
+
+
+def _append_latent_guide(ctx: _FullLoopContext) -> None:
+    """Pin a continuation's clean source tail as the last condition block.
+
+    The block sits at the target's own first positions, so the tail's video and
+    audio rows condition the window like the frames they repeat. Any task takes
+    it, on the block layout and with the task's own DiT.
+    """
+    from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.packed_tokens import (
+        minimax_h3_pack_audio_latent,
+        minimax_h3_patchify_video_latent,
+    )
+
+    if ctx.keyframe is not None:
+        raise ValueError("a continuation cannot be combined with keyframe rows")
+    video, audio = ctx.guide
+    ctx.condition_blocks = [
+        *(ctx.condition_blocks or ()),
+        {
+            "kind": "latent_guide",
+            "ref_audio_t": int(audio.shape[-1]),
+            "latent_t": int(video.shape[2]),
+            "latent_h": ctx.latent_h,
+            "latent_w": ctx.latent_w,
+        },
+    ]
+    video_rows = minimax_h3_patchify_video_latent(video, patch_size=[1, 2, 2])
+    audio_rows = minimax_h3_pack_audio_latent(audio)
+    ctx.cond_rows = _cat_optional(
+        [rows for rows in (ctx.cond_rows, video_rows) if rows is not None]
+    )
+    ctx.audio_ref_rows = _cat_optional(
+        [rows for rows in (ctx.audio_ref_rows, audio_rows) if rows is not None]
+    )
+    ctx.include_cond = True
 
 
 def _maybe_prepare_vsa_h3_step_metadata(
@@ -1585,19 +1639,20 @@ def _build_packed_layout(
         minimax_h3_packed_sequence_ref2va_blocks,
     )
 
-    if ctx.is_ref2va:
-        if ctx.ref2va_positive_blocks is None:
-            raise ValueError("ref2va ordered reference blocks missing")
+    if ctx.is_ref2va and ctx.condition_blocks is None:
+        raise ValueError("ref2va ordered reference blocks missing")
+    if ctx.condition_blocks is not None:
         packed = minimax_h3_packed_sequence_ref2va_blocks(
             text_len=int(emb["text_len"]),
             latent_t=ctx.latent_t,
             latent_h=ctx.latent_h,
             latent_w=ctx.latent_w,
             audio_t=ctx.audio_t,
-            ref_blocks=ctx.ref2va_positive_blocks,
+            ref_blocks=ctx.condition_blocks,
             keyframe_frame_indices=ctx.keyframe_frame_indices,
             frame_count=ctx.keyframe_frame_count,
             include_video_pos=include_video_pos,
+            timeline_start_frame=ctx.timeline_start_frame,
         )
     else:
         packed = minimax_h3_packed_sequence(
@@ -1620,9 +1675,9 @@ def _condition_audio_lengths(ctx: _FullLoopContext) -> list[int]:
     """Per-task condition audio T list for the noise-aug recipe."""
 
     condition_audio_t: list[int] = []
-    if ctx.ref2va_positive_blocks is not None:
-        for block in ctx.ref2va_positive_blocks:
-            if str(block["kind"]) in {"audio", "video", "video_audio"}:
+    if ctx.condition_blocks is not None:
+        for block in ctx.condition_blocks:
+            if str(block["kind"]) in {"audio", "video", "video_audio", "latent_guide"}:
                 ref_audio_t = int(block["ref_audio_t"])
                 if ref_audio_t > 0:
                     condition_audio_t.append(ref_audio_t)
@@ -1680,7 +1735,7 @@ def _apply_condition_noise_aug(
 
     if noise_visual_conditions:
         condition_shapes = _imgvid_condition_shapes(
-            ref2va_blocks=ctx.ref2va_positive_blocks,
+            ref2va_blocks=ctx.condition_blocks,
             keyframe=ctx.keyframe,
             is_ref2va=ctx.is_ref2va,
         )
@@ -1785,6 +1840,14 @@ def _publish_full_loop_outputs(
     batch.audio_latents = minimax_h3_unpack_audio_tokens(
         audio_target_rows, audio_t=ctx.audio_t * 2, audio_channel=2
     )
+    if ctx.guide is not None:
+        # The window's first frames are the source's; decode them from its
+        # clean latents, so the new frames continue exactly what it showed.
+        guide_video, guide_audio = ctx.guide
+        batch.latents[:, :, : guide_video.shape[2]] = guide_video.to(batch.latents)
+        batch.audio_latents[..., : guide_audio.shape[-1]] = guide_audio.to(
+            batch.audio_latents
+        )
 
 
 __all__ = [
