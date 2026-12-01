@@ -397,6 +397,7 @@ def test_the_anchor_is_its_clips_first_and_last_single_frame_planes(tmp_path):
     planes = minimax_h3_load_anchor(str(first))
     # 277 frames are 82 planes; plane 80 holds frame 272 alone
     assert torch.equal(planes, video[:, :, [0, 80]])
+    assert torch.equal(minimax_h3_load_anchor(str(first), capstone=False), video[:, :, :1])
 
     source = tmp_path / "1.safetensors"
     _save(source, 255, 277)
@@ -593,6 +594,7 @@ def test_continuation_reaches_the_plan():
         "latents": "/clips/a.safetensors",
         "overlap_frames": 22,
         "anchor": "/clips/0.safetensors",
+        "capstone": True,
     }
 
 
@@ -624,6 +626,23 @@ def test_continuation_reaches_the_plan():
             {"latents": "/a.safetensors", "overlap_frames": 22, "start_frame": 0},
             "unknown fields",
         ),
+        (
+            "t2va",
+            [],
+            {"latents": "/a.safetensors", "overlap_frames": 22, "capstone": False},
+            "continuation.capstone requires continuation.anchor",
+        ),
+        (
+            "t2va",
+            [],
+            {
+                "latents": "/a.safetensors",
+                "overlap_frames": 22,
+                "anchor": "/0.safetensors",
+                "capstone": 0,
+            },
+            "continuation.capstone must be a boolean",
+        ),
     ],
 )
 def test_continuation_requests_are_checked_at_entry(
@@ -637,6 +656,24 @@ def test_continuation_requests_are_checked_at_entry(
             target=T2VA_TARGET,
             continuation=continuation,
         )
+
+
+def test_an_anchor_keeps_its_capstone_unless_asked_not_to():
+    def capstone(**fields):
+        return minimax_h3_validate_canonical_request(
+            task="t2va",
+            prompt="p",
+            conditions=[],
+            target=T2VA_TARGET,
+            continuation={
+                "latents": "/a.safetensors",
+                "overlap_frames": 22,
+                "anchor": "/0.safetensors",
+                **fields,
+            },
+        )["continuation"]["capstone"]
+
+    assert (capstone(), capstone(capstone=False)) == (True, False)
 
 
 def test_the_video_api_forwards_both_fields():
@@ -849,5 +886,21 @@ def test_a_reanchored_window_sees_the_anchor_but_decodes_the_tail():
         torch.cat(
             [anchor[:, :, :1], run.guide_video[:, :, 1:], anchor[:, :, 1:]], dim=2
         ),
+    )
+    _assert_decoded_from_the_tail(run)
+
+
+def test_a_keystone_only_window_has_no_block_past_the_target():
+    """Without its capstone, an anchored window swaps in the keystone and adds
+    nothing after the target."""
+    keystone = torch.randn(1, 24, 1, 4, 6, generator=torch.Generator().manual_seed(9))
+    run = _run_window(keystone)
+    positive, g = run.positive, run.positions
+    assert int(positive.cond_row_idx.numel()) == 7 * 2 * 3
+    assert bool(
+        (g[positive.img_cond_seq_idx, 0] <= g[positive.img_target_seq_idx, 0].max()).all()
+    )
+    _assert_each_step_saw(
+        run, torch.cat([keystone, run.guide_video[:, :, 1:]], dim=2)
     )
     _assert_decoded_from_the_tail(run)

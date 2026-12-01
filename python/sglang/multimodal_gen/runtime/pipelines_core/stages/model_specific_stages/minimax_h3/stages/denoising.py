@@ -1389,8 +1389,8 @@ class _FullLoopContext:
         # [2,32,A]), and where the window starts on the source's timeline.
         "guide",
         "timeline_start_frame",
-        # A re-anchored continuation's keystone and capstone, [1,24,2,H,W]
-        # (continuation.minimax_h3_load_anchor).
+        # A re-anchored continuation's keystone and capstone, [1,24,2,H,W],
+        # or its keystone alone, [1,24,1,H,W] (continuation.minimax_h3_load_anchor).
         "anchor",
     )
 
@@ -1494,7 +1494,8 @@ def _append_latent_guide(ctx: _FullLoopContext) -> None:
     it, on the block layout and with the task's own DiT.
 
     A re-anchored window conditions on the anchor's keystone in place of the
-    tail's first plane and adds its capstone as a ``latent_anchor`` block. The
+    tail's first plane and, unless it keeps the keystone alone, adds its
+    capstone as a ``latent_anchor`` block. The
     decode still takes the true tail (``_publish_full_loop_outputs``).
     """
     from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.packed_tokens import (
@@ -1517,15 +1518,16 @@ def _append_latent_guide(ctx: _FullLoopContext) -> None:
     if ctx.anchor is not None:
         keystone, capstone = ctx.anchor[:, :, :1], ctx.anchor[:, :, 1:]
         video = torch.cat([keystone, video[:, :, 1:], capstone], dim=2)
-        blocks.append(
-            {
-                "kind": "latent_anchor",
-                "ref_audio_t": 0,
-                "latent_t": 1,
-                "latent_h": ctx.latent_h,
-                "latent_w": ctx.latent_w,
-            }
-        )
+        if capstone.shape[2]:
+            blocks.append(
+                {
+                    "kind": "latent_anchor",
+                    "ref_audio_t": 0,
+                    "latent_t": 1,
+                    "latent_h": ctx.latent_h,
+                    "latent_w": ctx.latent_w,
+                }
+            )
     ctx.condition_blocks = [*(ctx.condition_blocks or ()), *blocks]
     # Patchified plane by plane, so the capstone's rows follow the guide's.
     video_rows = minimax_h3_patchify_video_latent(video, patch_size=[1, 2, 2])
