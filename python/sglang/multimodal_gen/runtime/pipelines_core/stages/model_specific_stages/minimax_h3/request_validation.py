@@ -21,6 +21,9 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.m
     MINIMAX_H3_SUPPORTED_FPS,
     warn_unverified_short_edge,
 )
+from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.continuation import (
+    minimax_h3_validate_continuation,
+)
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.image_canvas import (
     MINIMAX_H3_IMAGE_PIXEL_GRID,
     minimax_h3_validate_min_generation_area,
@@ -310,6 +313,7 @@ def minimax_h3_validate_canonical_request(
     flow_shift: Any = None,
     audio_flow_shift: Any = None,
     seed: Any = None,
+    continuation: Any = None,
     **_extra_kwargs: Any,
 ) -> dict[str, Any]:
     """Validate and normalize a `minimax_h3.request/v1` canonical request.
@@ -317,6 +321,8 @@ def minimax_h3_validate_canonical_request(
     Returns the normalized canonical dict; raises ValueError with a field
     path on any violation. Conditions order is preserved (it is semantic:
     prompt ordinal labels reference it). seed=0 is a legal value.
+    ``continuation`` (continuation.py) is checked here for shape only; the
+    source file is read at pre-queue admission.
     """
     # Normalize the task name before profile lookup so offline callers match
     # the adapter behaviour.
@@ -403,6 +409,18 @@ def minimax_h3_validate_canonical_request(
         "conditions": normalized_conditions,
         "target": normalized_target,
     }
+    if continuation is not None:
+        if is_image:
+            raise ValueError("continuation is only supported for video tasks")
+        if any(
+            condition["role"] == MINIMAX_H3_CONDITION_ROLE_KEYFRAME
+            for condition in normalized_conditions
+        ):
+            raise ValueError(
+                "continuation cannot be combined with keyframes: the clip's first "
+                "frames repeat the source clip"
+            )
+        canonical["continuation"] = minimax_h3_validate_continuation(continuation)
     normalized_flow_shift = optional_positive_finite_float(flow_shift, "flow_shift")
     normalized_audio_flow_shift = optional_positive_finite_float(
         audio_flow_shift, "audio_flow_shift"

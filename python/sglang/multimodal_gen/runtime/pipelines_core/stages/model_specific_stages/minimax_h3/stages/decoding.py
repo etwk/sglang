@@ -643,6 +643,42 @@ class MiniMaxH3DecodingStage(DecodingStage):
             pixels = minimax_h3_resize_image_output(pixels, width, height)
         return OutputBatch(output=pixels, metrics=batch.metrics)
 
+    @staticmethod
+    def _save_latents(
+        batch: Req, video_latent: torch.Tensor, audio_latent: torch.Tensor
+    ) -> None:
+        """Keep the clip's latents for a later continuation (continuation.py).
+
+        Replica rank 0 writes them, as it writes the video, before the decode's
+        collectives.
+        """
+        path = getattr(batch.sampling_params, "save_latents", None)
+        if path is None:
+            return
+        from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.continuation import (
+            minimax_h3_on_replica_rank0,
+            minimax_h3_save_latents,
+        )
+        from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.resolved_plan import (
+            minimax_h3_plan_from_batch,
+        )
+
+        def save() -> None:
+            plan = minimax_h3_plan_from_batch(batch)
+            minimax_h3_save_latents(
+                path,
+                video=video_latent,
+                audio=audio_latent,
+                start_frame=(
+                    0
+                    if plan.continuation is None
+                    else int(plan.continuation["start_frame"])
+                ),
+                frame_count=int(plan.shape["frame_count"]),
+            )
+
+        minimax_h3_on_replica_rank0("latents save", save)
+
     @torch.no_grad()
     def forward(self, batch: Req, server_args: ServerArgs) -> OutputBatch:
         if self.audio_vae is None:
@@ -659,6 +695,7 @@ class MiniMaxH3DecodingStage(DecodingStage):
 
         if self.video_vae is None:
             raise RuntimeError("MiniMax H3 tasks require the video_vae output decoder")
+        self._save_latents(batch, visual_latent, audio_latent)
         batch_size = int(visual_latent.shape[0])
 
         def finish_audio(waveform: torch.Tensor, sample_rate: int) -> torch.Tensor:

@@ -56,6 +56,14 @@ class MiniMaxH3SamplingParams(SamplingParams):
         metadata={"batch_sig_exclude": True},
     )
     reference_resize_mode: str = MINIMAX_H3_DEFAULT_REFERENCE_RESIZE_MODE
+    # {"latents": path, "overlap_frames": n}: continue the clip whose latents
+    # that file holds (continuation.py).
+    continuation: dict[str, Any] | None = None
+    # Path to write this clip's latents to, for a later continuation.
+    save_latents: str | None = field(
+        default=None,
+        metadata={"batch_sig_exclude": True},
+    )
 
     @classmethod
     def video_request_extra_fields(cls) -> frozenset[str]:
@@ -71,6 +79,8 @@ class MiniMaxH3SamplingParams(SamplingParams):
                 "imgvid_cond_noise_aug_for_inference",
                 "audio_cond_noise_aug_for_inference",
                 "reference_resize_mode",
+                "continuation",
+                "save_latents",
             }
         )
 
@@ -301,6 +311,14 @@ class MiniMaxH3SamplingParams(SamplingParams):
                 "reference_resize_mode must be one of {'match', 'max', 'diffusers'}, "
                 f"got {self.reference_resize_mode!r}"
             )
+        if self.save_latents is not None:
+            from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.continuation import (
+                minimax_h3_validate_latents_path,
+            )
+
+            minimax_h3_validate_latents_path(self.save_latents, "save_latents")
+            if self.num_outputs_per_prompt != 1:
+                raise ValueError("save_latents names one file, so it takes one output")
 
     def build_request_extra(self, *, _seed_override: int | None = None) -> dict:
         _optional_unit_float(
@@ -332,6 +350,7 @@ class MiniMaxH3SamplingParams(SamplingParams):
                         if isinstance(self.seed, int)
                         else None
                     ),
+                    continuation=self.continuation,
                 )
             )
         elif (
@@ -339,10 +358,12 @@ class MiniMaxH3SamplingParams(SamplingParams):
             or self.target is not None
             or self.flow_shift is not None
             or self.audio_flow_shift is not None
+            or self.continuation is not None
+            or self.save_latents is not None
         ):
             raise ValueError(
                 "task is required when conditions/target/flow_shift/"
-                "audio_flow_shift are provided"
+                "audio_flow_shift/continuation/save_latents are provided"
             )
         return extra
 

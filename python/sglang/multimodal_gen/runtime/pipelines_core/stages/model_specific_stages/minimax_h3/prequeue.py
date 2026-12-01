@@ -13,11 +13,17 @@ import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
+import msgspec
+
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.constants import (
     MINIMAX_H3_DEFAULT_REFERENCE_RESIZE_MODE,
     MINIMAX_H3_MAX_DURATION_SECONDS,
     MINIMAX_H3_MIN_DURATION_SECONDS,
     MINIMAX_H3_SUPPORTED_FPS,
+)
+from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.continuation import (
+    minimax_h3_check_latents_output,
+    minimax_h3_resolve_continuation,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.material_io import (
     MINIMAX_H3_MATERIAL_PROBE_EXTRA_KEY,
@@ -34,6 +40,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.m
 )
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.time_request import (
     minimax_h3_align_frame_count,
+    minimax_h3_audio_latent_span,
     minimax_h3_audio_latent_t,
     minimax_h3_video_latent_t,
 )
@@ -45,22 +52,29 @@ _PROBE_MAX_THREADS = 8
 
 
 def _replace_plan_shape(
-    plan: MiniMaxH3ResolvedPlan, shape: dict[str, Any]
+    plan: MiniMaxH3ResolvedPlan,
+    shape: dict[str, Any],
+    continuation: dict[str, Any] | None,
 ) -> MiniMaxH3ResolvedPlan:
-    return MiniMaxH3ResolvedPlan(
-        task=plan.task,
-        prompt=plan.prompt,
-        seed=plan.seed,
-        materials=plan.materials,
-        encoders=plan.encoders,
-        branches=plan.branches,
-        default_flow_shift=plan.default_flow_shift,
-        default_audio_flow_shift=plan.default_audio_flow_shift,
-        flow_shift=plan.flow_shift,
-        audio_flow_shift=plan.audio_flow_shift,
-        shape=shape,
-        condition_mask=plan.condition_mask,
+    return msgspec.structs.replace(plan, shape=shape, continuation=continuation)
+
+
+def _resolve_continuation(
+    plan: MiniMaxH3ResolvedPlan, shape: dict[str, Any]
+) -> dict[str, Any] | None:
+    """Start the window behind its source clip; its audio follows the timeline."""
+    if plan.continuation is None:
+        return None
+    continuation = minimax_h3_resolve_continuation(
+        plan.continuation,
+        frame_count=int(shape["frame_count"]),
+        width=int(shape["width"]),
+        height=int(shape["height"]),
     )
+    shape["audio_latent_t"] = minimax_h3_audio_latent_span(
+        continuation["start_frame"], int(shape["frame_count"])
+    )
+    return continuation
 
 
 def _display_shape(facts: dict[str, Any], *, label: str) -> tuple[float, float]:
@@ -380,7 +394,13 @@ def minimax_h3_prepare_for_queue(batch: Any) -> MiniMaxH3ResolvedPlan:
         batch.extra[MINIMAX_H3_RESOLVED_MATERIAL_SHAPES_EXTRA_KEY] = material_shapes
 
         work_frames = _resolved_work_frame_count(plan, shape, probe_facts)
-        resolved_plan = _replace_plan_shape(plan, shape)
+        continuation = _resolve_continuation(plan, shape)
+        save_latents = getattr(batch.sampling_params, "save_latents", None)
+        if save_latents is not None:
+            if plan.output_modality != "video":
+                raise ValueError("save_latents is only supported for video tasks")
+            minimax_h3_check_latents_output(save_latents)
+        resolved_plan = _replace_plan_shape(plan, shape, continuation)
         batch.extra[MINIMAX_H3_RESOLVED_PLAN_EXTRA_KEY] = resolved_plan
         # Req delegates these fields to SamplingParams. Freezing them here makes
         # queue metadata and dynamic-batch signatures use the same final shape

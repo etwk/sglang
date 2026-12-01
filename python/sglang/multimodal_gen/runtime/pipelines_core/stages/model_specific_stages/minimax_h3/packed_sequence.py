@@ -33,6 +33,8 @@ _FRAME_PER_TOKEN = (1, 4, 4, 4, 4)
 _FRAME_RESCALE = 5.0 / 3.0
 _PATCH_H = 2
 _PATCH_W = 2
+# Ref2VA blocks with a video grid; each packs its audio rows before its video.
+_VIDEO_BLOCK_KINDS = ("video", "video_audio", "latent_guide")
 
 
 def _keyframe_cond_frame_indices(
@@ -306,6 +308,7 @@ def minimax_h3_packed_sequence_ref2va_blocks(
     audio_channel: int = 2,
     seq_len: int | None = None,
     include_video_pos: bool = False,
+    timeline_start_frame: int = 0,
 ) -> dict[str, Any]:
     """General ref2va-family packed layout.
 
@@ -314,6 +317,10 @@ def minimax_h3_packed_sequence_ref2va_blocks(
     - ``{"kind": "audio", "ref_audio_t": T}``
     - ``{"kind": "video"|"video_audio", "ref_audio_t": T,
        "latent_t": RT, "latent_h": RH, "latent_w": RW}``
+    - ``{"kind": "latent_guide", ...}`` with the ``video_audio`` fields: clean
+      latents of the target's first frames (continuation.py). It must be the
+      last block, on the target canvas, no longer than the target, and it sits
+      at the target's origin without advancing it.
 
     Optional first/last keyframes are packed immediately after text, matching
     Comfy's hybrid Ref2VA + guide layout. Video-bearing blocks pack their audio
@@ -321,7 +328,18 @@ def minimax_h3_packed_sequence_ref2va_blocks(
     origin and advance by the longer of the audio and video spans. Standalone
     audio advances the target origin by its own T, and image blocks advance it
     by one integer slot.
+
+    ``timeline_start_frame`` places the target at that frame of a longer
+    timeline: every temporal media position (audio, video, keyframes, the
+    latent guide) moves by its 5/3 RoPE units, while text and reference images
+    stay where they are.
     """
+    if (
+        isinstance(timeline_start_frame, bool)
+        or not isinstance(timeline_start_frame, int)
+        or timeline_start_frame < 0
+    ):
+        raise ValueError("timeline_start_frame must be a non-negative integer")
     if not isinstance(ref_blocks, Sequence) or isinstance(ref_blocks, (str, bytes)):
         raise ValueError("ref_blocks must be a sequence")
 
@@ -346,11 +364,22 @@ def minimax_h3_packed_sequence_ref2va_blocks(
             rows = rt * audio_channel
             item = {"kind": kind, "ref_audio_t": rt, "audio_rows": rows}
             ref_audio_rows += rows
-        elif kind in ("video", "video_audio"):
-            rt = _positive_int(raw, "ref_audio_t", path, allow_zero=True)
+        elif kind in _VIDEO_BLOCK_KINDS:
+            is_guide = kind == "latent_guide"
+            rt = _positive_int(raw, "ref_audio_t", path, allow_zero=not is_guide)
             vt = _positive_int(raw, "latent_t", path)
             vh = _positive_int(raw, "latent_h", path)
             vw = _positive_int(raw, "latent_w", path)
+            if is_guide and (
+                index != len(ref_blocks) - 1
+                or (vh, vw) != (latent_h, latent_w)
+                or vt > latent_t
+                or rt > audio_t
+            ):
+                raise ValueError(
+                    f"{path}: a latent_guide must be the last block, on the target "
+                    "canvas, and no longer than the target audio and video"
+                )
             frame_rows = (vh // _PATCH_H) * (vw // _PATCH_W)
             audio_rows = rt * audio_channel
             video_rows = vt * frame_rows
@@ -496,7 +525,8 @@ def minimax_h3_packed_sequence_ref2va_blocks(
             rv_g = g[visual_sl].view(vt, int(item["frame_rows"]), 3)
             rv_g[:, :, 0] = _video_t_grid(vt, t_cursor)[:, None]
             rv_g[:, :, 1:] = rv_frame[None]
-            t_cursor += max(float(ref_t), _video_t_span(vt))
+            if kind != "latent_guide":
+                t_cursor += max(float(ref_t), _video_t_span(vt))
 
     audio_t_grid = t_cursor + torch.arange(audio_t, dtype=torch.float64)
     g[audio_sl, 0] = audio_t_grid.repeat(audio_channel)
@@ -530,6 +560,16 @@ def minimax_h3_packed_sequence_ref2va_blocks(
     img_pos = _cat_ranges([keyframe_img_pos] + ref_img_pos_parts + [target_img_pos])
     audio_pos = _cat_ranges(ref_audio_pos_parts + [target_audio_pos])
 
+    if timeline_start_frame:
+        # Same fp64 value as vLLM-Omni's ``start * (40 / 24)``.
+        offset = timeline_start_frame * _FRAME_RESCALE
+        g[audio_pos, 0] += offset
+        g[keyframe_sl, 0] += offset
+        for item in block_slices:
+            if item["kind"] in _VIDEO_BLOCK_KINDS:
+                g[item["visual_sl"], 0] += offset
+        g[video_sl, 0] += offset
+
     update_mask = torch.zeros(img_pos.shape[0], dtype=torch.bool)
     update_mask[keyframe_rows + ref_visual_rows :] = True
     audio_update_mask = torch.zeros(audio_pos.shape[0], dtype=torch.bool)
@@ -553,7 +593,7 @@ def minimax_h3_packed_sequence_ref2va_blocks(
             ],
         }
         for item in block_slices
-        if item["kind"] in ("video", "video_audio")
+        if item["kind"] in _VIDEO_BLOCK_KINDS
     ]
     video_spans.append({"start": video_sl.start, "latent_shape": [latent_t, ph, pw]})
     cu = torch.tensor([0, used, seq_len], dtype=torch.int32)

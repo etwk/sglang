@@ -97,7 +97,16 @@ def minimax_h3_unpack_audio_tokens(
     return native.permute(0, 2, 1).contiguous()
 
 
+def minimax_h3_pack_audio_latent(latent: torch.Tensor) -> torch.Tensor:
+    """Pack SGLang audio VAE latent [C,latent_dim,T] into channel-major DiT rows."""
+
+    _rank(latent, "audio latent", 3)
+    channel, latent_dim, audio_t = (int(dim) for dim in latent.shape)
+    return latent.permute(0, 2, 1).reshape(channel * audio_t, latent_dim).contiguous()
+
+
 __all__ = [
+    "minimax_h3_pack_audio_latent",
     "minimax_h3_patchify_video_latent",
     "minimax_h3_unpack_audio_tokens",
     "minimax_h3_unpatchify_video_tokens",
