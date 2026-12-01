@@ -267,6 +267,7 @@ _FILE_OUTPUT_PATH_FIELDS = (
     ("output_path",),
     ("save_latents",),
     ("continuation", "latents"),
+    ("continuation", "anchor"),
 )
 
 

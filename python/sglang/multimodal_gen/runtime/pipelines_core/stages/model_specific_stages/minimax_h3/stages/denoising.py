@@ -243,7 +243,7 @@ def _imgvid_condition_shapes(
             kind = str(block["kind"])
             if kind == "image":
                 shapes.append((1, int(block["latent_h"]), int(block["latent_w"])))
-            elif kind in {"video", "video_audio", "latent_guide"}:
+            elif kind in {"video", "video_audio", "latent_guide", "latent_anchor"}:
                 shapes.append(
                     (
                         int(block["latent_t"]),
@@ -1389,6 +1389,9 @@ class _FullLoopContext:
         # [2,32,A]), and where the window starts on the source's timeline.
         "guide",
         "timeline_start_frame",
+        # A re-anchored continuation's keystone and capstone, [1,24,2,H,W]
+        # (continuation.minimax_h3_load_anchor).
+        "anchor",
     )
 
     def __init__(self) -> None:
@@ -1437,6 +1440,7 @@ def _resolve_full_loop_context(batch: Req) -> _FullLoopContext:
     if ctx.plan is not None and ctx.plan.continuation is not None:
         ctx.guide = (ctx.state["guide_video"], ctx.state["guide_audio"])
         ctx.timeline_start_frame = int(ctx.plan.continuation["start_frame"])
+        ctx.anchor = ctx.state.get("anchor_video")
     return ctx
 
 
@@ -1488,6 +1492,10 @@ def _append_latent_guide(ctx: _FullLoopContext) -> None:
     The block sits at the target's own first positions, so the tail's video and
     audio rows condition the window like the frames they repeat. Any task takes
     it, on the block layout and with the task's own DiT.
+
+    A re-anchored window conditions on the anchor's keystone in place of the
+    tail's first plane and adds its capstone as a ``latent_anchor`` block. The
+    decode still takes the true tail (``_publish_full_loop_outputs``).
     """
     from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.packed_tokens import (
         minimax_h3_pack_audio_latent,
@@ -1497,16 +1505,29 @@ def _append_latent_guide(ctx: _FullLoopContext) -> None:
     if ctx.keyframe is not None:
         raise ValueError("a continuation cannot be combined with keyframe rows")
     video, audio = ctx.guide
-    ctx.condition_blocks = [
-        *(ctx.condition_blocks or ()),
+    blocks = [
         {
             "kind": "latent_guide",
             "ref_audio_t": int(audio.shape[-1]),
             "latent_t": int(video.shape[2]),
             "latent_h": ctx.latent_h,
             "latent_w": ctx.latent_w,
-        },
+        }
     ]
+    if ctx.anchor is not None:
+        keystone, capstone = ctx.anchor[:, :, :1], ctx.anchor[:, :, 1:]
+        video = torch.cat([keystone, video[:, :, 1:], capstone], dim=2)
+        blocks.append(
+            {
+                "kind": "latent_anchor",
+                "ref_audio_t": 0,
+                "latent_t": 1,
+                "latent_h": ctx.latent_h,
+                "latent_w": ctx.latent_w,
+            }
+        )
+    ctx.condition_blocks = [*(ctx.condition_blocks or ()), *blocks]
+    # Patchified plane by plane, so the capstone's rows follow the guide's.
     video_rows = minimax_h3_patchify_video_latent(video, patch_size=[1, 2, 2])
     audio_rows = minimax_h3_pack_audio_latent(audio)
     ctx.cond_rows = _cat_optional(

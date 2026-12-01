@@ -35,6 +35,14 @@ _PATCH_H = 2
 _PATCH_W = 2
 # Ref2VA blocks with a video grid; each packs its audio rows before its video.
 _VIDEO_BLOCK_KINDS = ("video", "video_audio", "latent_guide")
+# One visual plane each, attended densely: no audio rows, no SubBlock grid.
+_DENSE_VISUAL_KINDS = ("image", "latent_anchor")
+
+
+def _is_latent_anchor(raw: object) -> bool:
+    return isinstance(raw, Mapping) and (
+        raw.get("kind", raw.get("type")) == "latent_anchor"
+    )
 
 
 def _keyframe_cond_frame_indices(
@@ -321,6 +329,10 @@ def minimax_h3_packed_sequence_ref2va_blocks(
       latents of the target's first frames (continuation.py). It must be the
       last block, on the target canvas, no longer than the target, and it sits
       at the target's origin without advancing it.
+    - ``{"kind": "latent_anchor", "ref_audio_t": 0, "latent_t": 1, ...}``: a
+      re-anchored continuation's capstone, one video plane on the target
+      canvas. Only it may follow the latent_guide. It sits one plane past the
+      target's end, does not advance the origin, and attends densely.
 
     Optional first/last keyframes are packed immediately after text, matching
     Comfy's hybrid Ref2VA + guide layout. Video-bearing blocks pack their audio
@@ -353,7 +365,25 @@ def minimax_h3_packed_sequence_ref2va_blocks(
         kind = raw.get("kind", raw.get("type"))
         if not isinstance(kind, str) or not kind:
             raise ValueError(f"{path}.kind must be a non-empty string")
-        if kind == "image":
+        if kind == "latent_anchor":
+            rt = _positive_int(raw, "ref_audio_t", path, allow_zero=True)
+            vt = _positive_int(raw, "latent_t", path)
+            vh = _positive_int(raw, "latent_h", path)
+            vw = _positive_int(raw, "latent_w", path)
+            if (
+                index != len(ref_blocks) - 1
+                or not parsed
+                or parsed[-1]["kind"] != "latent_guide"
+                or (rt, vt, vh, vw) != (0, 1, latent_h, latent_w)
+            ):
+                raise ValueError(
+                    f"{path}: a latent_anchor is one video plane on the target "
+                    "canvas, and the last block, right after the latent_guide"
+                )
+            rows = (vh // _PATCH_H) * (vw // _PATCH_W)
+            item = {"kind": kind, "latent_h": vh, "latent_w": vw, "rows": rows}
+            ref_visual_rows += rows
+        elif kind == "image":
             rh = _positive_int(raw, "latent_h", path)
             rw = _positive_int(raw, "latent_w", path)
             rows = (rh // _PATCH_H) * (rw // _PATCH_W)
@@ -371,14 +401,19 @@ def minimax_h3_packed_sequence_ref2va_blocks(
             vh = _positive_int(raw, "latent_h", path)
             vw = _positive_int(raw, "latent_w", path)
             if is_guide and (
-                index != len(ref_blocks) - 1
+                index < len(ref_blocks) - 2
+                or (
+                    index == len(ref_blocks) - 2
+                    and not _is_latent_anchor(ref_blocks[index + 1])
+                )
                 or (vh, vw) != (latent_h, latent_w)
                 or vt > latent_t
                 or rt > audio_t
             ):
                 raise ValueError(
-                    f"{path}: a latent_guide must be the last block, on the target "
-                    "canvas, and no longer than the target audio and video"
+                    f"{path}: a latent_guide must be the last block but for a "
+                    "latent_anchor, on the target canvas, and no longer than the "
+                    "target audio and video"
                 )
             frame_rows = (vh // _PATCH_H) * (vw // _PATCH_W)
             audio_rows = rt * audio_channel
@@ -429,7 +464,7 @@ def minimax_h3_packed_sequence_ref2va_blocks(
     block_slices: list[dict[str, object]] = []
     for item in parsed:
         kind = str(item["kind"])
-        if kind == "image":
+        if kind in _DENSE_VISUAL_KINDS:
             rows = int(item["rows"])
             visual_sl = slice(cursor, cursor + rows)
             cursor = visual_sl.stop
@@ -480,6 +515,13 @@ def minimax_h3_packed_sequence_ref2va_blocks(
             g[visual_sl, 1] = ref_hh.reshape(-1)
             g[visual_sl, 2] = ref_ww.reshape(-1)
             t_cursor += 1.0
+        elif kind == "latent_anchor":
+            # It follows the latent_guide, so t_cursor is the target's origin.
+            visual_sl = item["visual_sl"]
+            assert isinstance(visual_sl, slice)
+            ref_img_pos_parts.append(_range_for_slice(visual_sl))
+            g[visual_sl, 0] = t_cursor + _video_t_span(latent_t)
+            g[visual_sl, 1:] = target_frame
         elif kind == "audio":
             audio_ref_sl = item["audio_sl"]
             assert isinstance(audio_ref_sl, slice)
@@ -566,7 +608,7 @@ def minimax_h3_packed_sequence_ref2va_blocks(
         g[audio_pos, 0] += offset
         g[keyframe_sl, 0] += offset
         for item in block_slices:
-            if item["kind"] in _VIDEO_BLOCK_KINDS:
+            if item["kind"] in (*_VIDEO_BLOCK_KINDS, "latent_anchor"):
                 g[item["visual_sl"], 0] += offset
         g[video_sl, 0] += offset
 
@@ -606,7 +648,7 @@ def minimax_h3_packed_sequence_ref2va_blocks(
     cond_audio_stream_lens: list[int] = []
     for item in parsed:
         kind = str(item["kind"])
-        if kind == "image":
+        if kind in _DENSE_VISUAL_KINDS:
             cond_event_orders.append(("imgvid", len(cond_image_shapes)))
             cond_image_shapes.append(
                 (

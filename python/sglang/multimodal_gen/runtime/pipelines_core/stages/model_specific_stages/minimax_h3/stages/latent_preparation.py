@@ -156,21 +156,36 @@ class MiniMaxH3LatentPreparationStage(PipelineStage):
         }
         if plan.continuation is not None:
             from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.continuation import (
+                minimax_h3_load_anchor,
                 minimax_h3_load_continuation_tail,
                 minimax_h3_on_replica_rank0,
             )
 
-            guide_video, guide_audio = minimax_h3_on_replica_rank0(
-                "continuation load",
-                lambda: minimax_h3_load_continuation_tail(plan.continuation),
-            )
-            if tuple(guide_video.shape[-2:]) != (latent_h, latent_w):
-                raise ValueError(
-                    f"continuation latents {tuple(guide_video.shape[-2:])} do not "
-                    f"match the target latent canvas {(latent_h, latent_w)}"
+            continuation = plan.continuation
+
+            def load():
+                anchor = continuation.get("anchor")
+                return (
+                    minimax_h3_load_continuation_tail(continuation),
+                    None if anchor is None else minimax_h3_load_anchor(anchor),
                 )
+
+            (guide_video, guide_audio), anchor = minimax_h3_on_replica_rank0(
+                "continuation load", load
+            )
+            for name, video in (("continuation", guide_video), ("anchor", anchor)):
+                if video is not None and tuple(video.shape[-2:]) != (
+                    latent_h,
+                    latent_w,
+                ):
+                    raise ValueError(
+                        f"{name} latents {tuple(video.shape[-2:])} do not match "
+                        f"the target latent canvas {(latent_h, latent_w)}"
+                    )
             state["guide_video"] = guide_video
             state["guide_audio"] = guide_audio
+            if anchor is not None:
+                state["anchor_video"] = anchor
         batch.extra[MINIMAX_H3_DENOISE_STATE_EXTRA_KEY] = state
 
     def verify_input(self, batch: Req, server_args: ServerArgs) -> VerificationResult:
