@@ -636,10 +636,22 @@ def test_build_sampling_params_rejects_output_path_traversal(monkeypatch, tmp_pa
 @pytest.mark.parametrize(
     ("field", "to_kwargs"),
     [
-        ("save_latents", lambda path: {"save_latents": path}),
+        ("save_latents", lambda path, root: {"save_latents": path}),
         (
             "continuation.latents",
-            lambda path: {"continuation": {"latents": path, "overlap_frames": 22}},
+            lambda path, root: {
+                "continuation": {"latents": path, "overlap_frames": 22}
+            },
+        ),
+        (
+            "continuation.anchor",
+            lambda path, root: {
+                "continuation": {
+                    "latents": str(root / "job" / "1.safetensors"),
+                    "overlap_frames": 22,
+                    "anchor": path,
+                }
+            },
         ),
     ],
 )
@@ -652,12 +664,14 @@ def test_build_sampling_params_keeps_latents_files_in_output_root(
     )
     with pytest.raises(HTTPException) as exc_info:
         utils.build_sampling_params(
-            "request", prompt="p", **to_kwargs(str(tmp_path.parent / "a.safetensors"))
+            "request",
+            prompt="p",
+            **to_kwargs(str(tmp_path.parent / "a.safetensors"), tmp_path),
         )
     assert exc_info.value.status_code == 400
     assert field in exc_info.value.detail
 
-    inside = to_kwargs(str(tmp_path / "job" / "a.safetensors"))
+    inside = to_kwargs(str(tmp_path / "job" / "a.safetensors"), tmp_path)
     utils.build_sampling_params("request", prompt="p", **inside)
     assert {key: captured[key] for key in inside} == inside
 

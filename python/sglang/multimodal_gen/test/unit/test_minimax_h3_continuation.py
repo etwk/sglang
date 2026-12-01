@@ -17,6 +17,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.m
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.continuation import (
     MINIMAX_H3_MAX_TIMELINE_FRAMES,
     minimax_h3_check_latents_output,
+    minimax_h3_load_anchor,
     minimax_h3_load_continuation_tail,
     minimax_h3_on_replica_rank0,
     minimax_h3_resolve_continuation,
@@ -202,6 +203,88 @@ def test_latent_guide_rejects_what_it_cannot_repeat(blocks, audio_t):
         )
 
 
+def _anchor(h: int = 4, w: int = 6) -> dict:
+    return {
+        "kind": "latent_anchor",
+        "ref_audio_t": 0,
+        "latent_t": 1,
+        "latent_h": h,
+        "latent_w": w,
+    }
+
+
+def test_the_capstone_sits_one_plane_past_the_target_on_the_timeline():
+    def pack(latent_t, blocks):
+        return minimax_h3_packed_sequence_ref2va_blocks(
+            text_len=5,
+            latent_t=latent_t,
+            latent_h=4,
+            latent_w=6,
+            audio_t=65,
+            ref_blocks=blocks,
+            timeline_start_frame=221,
+        )
+
+    frame_rows = 2 * 3
+    guided = pack(12, [_guide(7, 36)])
+    anchored = pack(12, [_guide(7, 36), _anchor()])
+    one_plane_longer = pack(13, [_guide(7, 36)])
+    g = anchored["img_position_ids"]
+    cond = anchored["img_pos"][~anchored["update_mask"]]
+    assert cond.numel() == (7 + 1) * frame_rows
+
+    # the guide, the target and all audio keep their positions
+    g_guided = guided["img_position_ids"]
+    target = anchored["img_pos"][anchored["update_mask"]]
+    assert torch.equal(g[target], g_guided[guided["img_pos"][guided["update_mask"]]])
+    assert torch.equal(
+        g[cond[:-frame_rows]], g_guided[guided["img_pos"][~guided["update_mask"]]]
+    )
+    assert torch.equal(g[anchored["audio_pos"]], g_guided[guided["audio_pos"]])
+    # the capstone is where a thirteenth target plane would be
+    next_plane = one_plane_longer["img_pos"][one_plane_longer["update_mask"]][
+        -frame_rows:
+    ]
+    torch.testing.assert_close(
+        g[cond[-frame_rows:]],
+        one_plane_longer["img_position_ids"][next_plane],
+        rtol=0,
+        atol=1e-9,
+    )
+    # one plane, so dense: the cube mask refuses a one-plane independent cube
+    layout = anchored["stream_layout"]
+    assert layout["cond_image_shapes"][-1] == (1, 2, 3)
+    assert layout["cond_image_roles"][-1] == "dense_prefix"
+    guide_span, target_span = guided["video_spans"]
+    assert anchored["video_spans"] == [
+        guide_span,
+        {**target_span, "start": target_span["start"] + frame_rows},
+    ]
+
+
+@pytest.mark.parametrize(
+    "blocks",
+    [
+        [_anchor()],  # no guide to anchor
+        [_anchor(), _guide(7, 36)],  # before the guide
+        [_guide(7, 36), _anchor(), {"kind": "audio", "ref_audio_t": 9}],  # not last
+        [_guide(7, 36), _anchor(h=6)],  # another canvas
+        [_guide(7, 36), {**_anchor(), "latent_t": 2}],  # more than one plane
+        [_guide(7, 36), {**_anchor(), "ref_audio_t": 3}],  # audio
+    ],
+)
+def test_latent_anchor_is_one_plane_right_after_the_guide(blocks):
+    with pytest.raises(ValueError, match="latent_anchor"):
+        minimax_h3_packed_sequence_ref2va_blocks(
+            text_len=5,
+            latent_t=12,
+            latent_h=4,
+            latent_w=6,
+            audio_t=65,
+            ref_blocks=blocks,
+        )
+
+
 def test_audio_latents_pack_into_the_rows_the_dit_unpacks():
     audio = torch.randn(2, 32, 36)
     rows = minimax_h3_pack_audio_latent(audio)
@@ -306,6 +389,31 @@ def test_a_source_replaced_after_admission_is_refused(tmp_path):
     _save(path, 221, 243)
     with pytest.raises(ValueError, match="changed after the request was admitted"):
         minimax_h3_load_continuation_tail(resolved)
+
+
+def test_the_anchor_is_its_clips_first_and_last_single_frame_planes(tmp_path):
+    first = tmp_path / "0.safetensors"
+    video, _ = _save(first, 0, 277)
+    planes = minimax_h3_load_anchor(str(first))
+    # 277 frames are 82 planes; plane 80 holds frame 272 alone
+    assert torch.equal(planes, video[:, :, [0, 80]])
+
+    source = tmp_path / "1.safetensors"
+    _save(source, 255, 277)
+    request = {"latents": str(source), "overlap_frames": 22, "anchor": str(first)}
+    resolved = minimax_h3_resolve_continuation(
+        request, frame_count=277, width=96, height=64
+    )
+    assert resolved["anchor"] == str(first)
+    other_canvas = tmp_path / "wide.safetensors"
+    _save(other_canvas, 0, 277, w=8)
+    with pytest.raises(ValueError, match="anchor must be on the source clip's canvas"):
+        minimax_h3_resolve_continuation(
+            {**request, "anchor": str(other_canvas)},
+            frame_count=277,
+            width=96,
+            height=64,
+        )
 
 
 def test_latents_never_replace_a_file(tmp_path):
@@ -431,8 +539,8 @@ def test_replica_rank0_saves_the_latents_a_continuation_reads(tmp_path, monkeypa
     assert torch.equal(tail[0], video[:, :, -7:])
 
 
-def test_a_peer_rank_takes_the_tail_from_replica_rank0(monkeypatch):
-    """Latent preparation on rank 1 never opens the file: here it does not exist."""
+def test_a_peer_rank_takes_the_tail_and_anchor_from_replica_rank0(monkeypatch):
+    """Latent preparation on rank 1 never opens the files: here they do not exist."""
     from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.stages.latent_preparation import (
         MiniMaxH3LatentPreparationStage,
     )
@@ -447,18 +555,22 @@ def test_a_peer_rank_takes_the_tail_from_replica_rank0(monkeypatch):
         continuation={
             "latents": "/nonexistent/a.safetensors",
             "overlap_frames": 22,
+            "anchor": "/nonexistent/0.safetensors",
             "start_frame": 221,
             "source_start_frame": 0,
             "source_frame_count": 243,
         },
     )
-    tail = _clip(221, 22, h=plan.shape["height"] // 16, w=plan.shape["width"] // 16)
-    _on_replica(monkeypatch, _Replica(1, (None, tail)))
+    h, w = plan.shape["height"] // 16, plan.shape["width"] // 16
+    tail = _clip(221, 22, h=h, w=w)
+    anchor = torch.randn(1, 24, 2, h, w)
+    _on_replica(monkeypatch, _Replica(1, (None, (tail, anchor))))
     batch = SimpleNamespace(extra={})
     stage = MiniMaxH3LatentPreparationStage.__new__(MiniMaxH3LatentPreparationStage)
     stage._prepare_denoise_state_from_plan(batch, plan, None)
     state = batch.extra[MINIMAX_H3_DENOISE_STATE_EXTRA_KEY]
     assert state["guide_video"] is tail[0] and state["guide_audio"] is tail[1]
+    assert state["anchor_video"] is anchor
 
 
 # ---- the request -----------------------------------------------------------------
@@ -470,12 +582,17 @@ def test_continuation_reaches_the_plan():
         prompt="p",
         conditions=[],
         target=T2VA_TARGET,
-        continuation={"latents": "/clips/a.safetensors", "overlap_frames": 22},
+        continuation={
+            "latents": "/clips/a.safetensors",
+            "overlap_frames": 22,
+            "anchor": "/clips/0.safetensors",
+        },
     )
     plan = minimax_h3_resolve_plan(canonical)
     assert plan.continuation == {
         "latents": "/clips/a.safetensors",
         "overlap_frames": 22,
+        "anchor": "/clips/0.safetensors",
     }
 
 
@@ -491,6 +608,16 @@ def test_continuation_reaches_the_plan():
         ("t2va", [], {"latents": "/a.safetensors", "overlap_frames": 23}, "17n\\+5"),
         ("t2va", [], {"latents": "a.safetensors", "overlap_frames": 22}, "absolute"),
         ("t2va", [], {"latents": "/a.pt", "overlap_frames": 22}, ".safetensors"),
+        (
+            "t2va",
+            [],
+            {
+                "latents": "/a.safetensors",
+                "overlap_frames": 22,
+                "anchor": "0.safetensors",
+            },
+            "continuation.anchor must be an absolute path",
+        ),
         (
             "t2va",
             [],
@@ -554,28 +681,41 @@ def test_save_latents_names_one_file():
 # ---- the denoise -----------------------------------------------------------------
 
 
-def test_the_window_is_conditioned_on_the_tail_and_decoded_from_it():
-    """Through the denoise stage's own phases: the DiT sees the tail at the
-    target's first positions, never updates it, and the published latents start
-    with the clean tail rather than the sampled overlap."""
+def _run_window(anchor: torch.Tensor | None = None) -> SimpleNamespace:
+    """A continuation window at frame 221 through the denoise stage's own
+    phases, with a stub DiT: what each step's DiT call saw, and what the stage
+    published for the decode."""
     latent_t, latent_h, latent_w, start = 12, 4, 6, 221
     audio_t = minimax_h3_audio_latent_span(start, 39)
     guide_video, guide_audio = _clip(start, 22, seed=5)
+    continuation = {
+        "latents": "/clips/a.safetensors",
+        "overlap_frames": 22,
+        "start_frame": start,
+        "source_start_frame": 0,
+        "source_frame_count": 243,
+    }
+    state = {
+        "initial_video_rows": torch.randn(latent_t * 6, 96),
+        "initial_audio_rows": torch.randn(2 * audio_t, 32),
+        "latent_t": latent_t,
+        "latent_h": latent_h,
+        "latent_w": latent_w,
+        "audio_t": audio_t,
+        "guide_video": guide_video,
+        "guide_audio": guide_audio,
+    }
+    if anchor is not None:
+        continuation["anchor"] = "/clips/0.safetensors"
+        state["anchor_video"] = anchor
     plan = msgspec.structs.replace(
         minimax_h3_resolve_plan(
             minimax_h3_validate_canonical_request(
                 task="t2va", prompt="p", conditions=[], target=T2VA_TARGET, seed=3
             )
         ),
-        continuation={
-            "latents": "/clips/a.safetensors",
-            "overlap_frames": 22,
-            "start_frame": start,
-            "source_start_frame": 0,
-            "source_frame_count": 243,
-        },
+        continuation=continuation,
     )
-    target_rows = latent_t * (latent_h // 2) * (latent_w // 2)
     batch = SimpleNamespace(
         extra={
             MINIMAX_H3_RESOLVED_PLAN_EXTRA_KEY: plan,
@@ -586,16 +726,7 @@ def test_the_window_is_conditioned_on_the_tail_and_decoded_from_it():
                 "video": minimax_h3_time_shift_sigmas(num_steps=3),
                 "audio": minimax_h3_time_shift_sigmas(num_steps=3),
             },
-            MINIMAX_H3_DENOISE_STATE_EXTRA_KEY: {
-                "initial_video_rows": torch.randn(target_rows, 96),
-                "initial_audio_rows": torch.randn(2 * audio_t, 32),
-                "latent_t": latent_t,
-                "latent_h": latent_h,
-                "latent_w": latent_w,
-                "audio_t": audio_t,
-                "guide_video": guide_video,
-                "guide_audio": guide_audio,
-            },
+            MINIMAX_H3_DENOISE_STATE_EXTRA_KEY: state,
         }
     )
 
@@ -612,17 +743,6 @@ def test_the_window_is_conditioned_on_the_tail_and_decoded_from_it():
         device=torch.device("cpu"),
     )
     initial_video, initial_audio = denoising._expand_initial_rows(ctx, positive)
-    guide_rows = int(positive.cond_row_idx.numel())
-    assert guide_rows == 7 * (latent_h // 2) * (latent_w // 2)
-    assert int(positive.audio_ref_row_idx.numel()) == 2 * guide_audio.shape[-1]
-    # on the source's timeline, the tail where the window's first frames are
-    g = packed["img_position_ids"]
-    assert g[positive.img_target_seq_idx[0], 0] == pytest.approx(3 + start * 5 / 3)
-    assert torch.equal(
-        g[positive.img_cond_seq_idx], g[positive.img_target_seq_idx[:guide_rows]]
-    )
-    clean_rows = minimax_h3_patchify_video_latent(guide_video, patch_size=[1, 2, 2])
-
     seen = []
 
     def model_forward(_model, kwargs, step):
@@ -635,7 +755,7 @@ def test_the_window_is_conditioned_on_the_tail_and_decoded_from_it():
         )
         gen = torch.Generator().manual_seed(step)
         return (
-            torch.randn(target_rows, 96, generator=gen),
+            torch.randn(latent_t * 6, 96, generator=gen),
             torch.randn(positive.audio_pos.numel(), 32, generator=gen),
         )
 
@@ -651,13 +771,6 @@ def test_the_window_is_conditioned_on_the_tail_and_decoded_from_it():
         sigmas_audio=ctx.sigmas["audio"],
         device=torch.device("cpu"),
     )
-    assert len(seen) == 3
-    for video_in, audio_in in seen:
-        # every step sees the tail under the 0.999 condition mix, video only
-        assert not torch.equal(video_in, clean_rows)
-        torch.testing.assert_close(video_in, clean_rows, rtol=0, atol=0.01)
-        assert torch.equal(audio_in, minimax_h3_pack_audio_latent(guide_audio))
-
     denoising._publish_full_loop_outputs(
         ctx,
         batch=batch,
@@ -665,15 +778,76 @@ def test_the_window_is_conditioned_on_the_tail_and_decoded_from_it():
         video_rows=video_rows,
         audio_rows=audio_rows,
     )
-    assert batch.latents.shape == (1, 24, latent_t, latent_h, latent_w)
-    assert batch.audio_latents.shape == (2, 32, audio_t)
-    # the overlap is the clean tail; the rest is what the loop sampled
     sampled = minimax_h3_unpatchify_video_tokens(
         video_rows[positive.video_target_slice],
         latent_shape=[latent_t, latent_h // 2, latent_w // 2, 24],
         patch_size=[1, 2, 2],
     )
-    assert torch.equal(batch.latents[:, :, :7], guide_video)
-    assert torch.equal(batch.latents[:, :, 7:], sampled[:, :, 7:])
-    assert not torch.equal(sampled[:, :, :7], guide_video)
-    assert torch.equal(batch.audio_latents[..., : guide_audio.shape[-1]], guide_audio)
+    return SimpleNamespace(
+        start=start,
+        guide_video=guide_video,
+        guide_audio=guide_audio,
+        positions=packed["img_position_ids"],
+        positive=positive,
+        seen=seen,
+        sampled=sampled,
+        batch=batch,
+    )
+
+
+def _assert_each_step_saw(run, video: torch.Tensor) -> None:
+    """Every step's DiT input holds ``video`` under the 0.999 condition mix,
+    and the tail's audio clean."""
+    clean_rows = minimax_h3_patchify_video_latent(video, patch_size=[1, 2, 2])
+    assert len(run.seen) == 3
+    for video_in, audio_in in run.seen:
+        assert not torch.equal(video_in, clean_rows)
+        torch.testing.assert_close(video_in, clean_rows, rtol=0, atol=0.01)
+        assert torch.equal(audio_in, minimax_h3_pack_audio_latent(run.guide_audio))
+
+
+def _assert_decoded_from_the_tail(run) -> None:
+    """The overlap is the clean tail; the rest is what the loop sampled."""
+    latents, audio_latents = run.batch.latents, run.batch.audio_latents
+    assert latents.shape == (1, 24, 12, 4, 6)
+    assert torch.equal(latents[:, :, :7], run.guide_video)
+    assert torch.equal(latents[:, :, 7:], run.sampled[:, :, 7:])
+    assert not torch.equal(run.sampled[:, :, :7], run.guide_video)
+    assert torch.equal(audio_latents[..., : run.guide_audio.shape[-1]], run.guide_audio)
+
+
+def test_the_window_is_conditioned_on_the_tail_and_decoded_from_it():
+    """The DiT sees the tail at the target's first positions, never updates it,
+    and the published latents start with the clean tail rather than the
+    sampled overlap."""
+    run = _run_window()
+    positive, g = run.positive, run.positions
+    guide_rows = int(positive.cond_row_idx.numel())
+    assert guide_rows == 7 * 2 * 3
+    assert int(positive.audio_ref_row_idx.numel()) == 2 * run.guide_audio.shape[-1]
+    # on the source's timeline, the tail where the window's first frames are
+    assert g[positive.img_target_seq_idx[0], 0] == pytest.approx(3 + run.start * 5 / 3)
+    assert torch.equal(
+        g[positive.img_cond_seq_idx], g[positive.img_target_seq_idx[:guide_rows]]
+    )
+    _assert_each_step_saw(run, run.guide_video)
+    _assert_decoded_from_the_tail(run)
+
+
+def test_a_reanchored_window_sees_the_anchor_but_decodes_the_tail():
+    """The keystone stands in for the tail's first plane and the capstone
+    follows the target, in every step; neither reaches the decode."""
+    anchor = torch.randn(1, 24, 2, 4, 6, generator=torch.Generator().manual_seed(9))
+    run = _run_window(anchor)
+    positive, g = run.positive, run.positions
+    frame_rows = 2 * 3
+    assert int(positive.cond_row_idx.numel()) == (7 + 1) * frame_rows
+    capstone_rows = positive.img_cond_seq_idx[-frame_rows:]
+    assert bool((g[capstone_rows, 0] > g[positive.img_target_seq_idx, 0].max()).all())
+    _assert_each_step_saw(
+        run,
+        torch.cat(
+            [anchor[:, :, :1], run.guide_video[:, :, 1:], anchor[:, :, 1:]], dim=2
+        ),
+    )
+    _assert_decoded_from_the_tail(run)

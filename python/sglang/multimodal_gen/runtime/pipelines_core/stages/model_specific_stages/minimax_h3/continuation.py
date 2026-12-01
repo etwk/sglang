@@ -19,6 +19,14 @@ window starts that many frames before the source ends, on the same timeline:
 The algorithm is vLLM-Omni's ``continue_from`` (after
 ComfyUI-Minimax-H3-Continuation). Latents live in safetensors files rather
 than process memory, so a chain survives an engine restart.
+
+A chain carries each window's generated latents into the next, so its look
+drifts. ``continuation.anchor`` names a clean earlier clip, normally the
+chain's first window, and re-anchors the window to it (Geiru's Keystone and
+Capstone, adapted to the latent guide): the anchor's first plane stands in for
+the tail's first plane, and the first plane of its last 17-frame group sits
+one plane past the window's end. Both only condition the window; neither is
+decoded.
 """
 
 from __future__ import annotations
@@ -94,10 +102,13 @@ def minimax_h3_validate_continuation(value: Any) -> dict[str, Any]:
     path = "continuation"
     if not isinstance(value, Mapping):
         raise ValueError(f"{path} must be an object")
-    unknown = set(value) - {"latents", "overlap_frames"}
+    unknown = set(value) - {"latents", "overlap_frames", "anchor"}
     if unknown:
         raise ValueError(f"{path} has unknown fields: {sorted(unknown)}")
     latents = minimax_h3_validate_latents_path(value.get("latents"), f"{path}.latents")
+    anchor = value.get("anchor")
+    if anchor is not None:
+        anchor = minimax_h3_validate_latents_path(anchor, f"{path}.anchor")
     overlap = value.get("overlap_frames")
     if (
         isinstance(overlap, bool)
@@ -109,7 +120,10 @@ def minimax_h3_validate_continuation(value: Any) -> dict[str, Any]:
             f"{path}.overlap_frames must be an integer on the 17n+5 frame grid, "
             f"got {overlap!r}"
         )
-    return {"latents": latents, "overlap_frames": overlap}
+    validated = {"latents": latents, "overlap_frames": overlap}
+    if anchor is not None:
+        validated["anchor"] = anchor
+    return validated
 
 
 @dataclass(frozen=True)
@@ -225,6 +239,10 @@ def minimax_h3_resolve_continuation(
             "continuation chains are limited to "
             f"{MINIMAX_H3_MAX_TIMELINE_FRAMES // MINIMAX_H3_SUPPORTED_FPS} seconds"
         )
+    if "anchor" in continuation:
+        anchor = _read_clip(continuation["anchor"])
+        if (anchor.latent_h, anchor.latent_w) != (clip.latent_h, clip.latent_w):
+            raise ValueError("continuation.anchor must be on the source clip's canvas")
     return {
         **continuation,
         "start_frame": start_frame,
@@ -261,6 +279,27 @@ def minimax_h3_load_continuation_tail(
         if not torch.isfinite(tensor).all():
             raise ValueError(f"{path}: {name} latents are not finite")
     return video.contiguous(), audio.contiguous()
+
+
+def minimax_h3_load_anchor(path: str) -> torch.Tensor:
+    """The anchor clip's keystone and capstone planes, ``[1, 24, 2, H, W]``.
+
+    The keystone is the clip's first plane. The capstone is the first plane of
+    its last 17-frame group, which on the 17n+5 grid is two planes from the end.
+    Each holds a single frame.
+    """
+    from safetensors import safe_open
+
+    clip = _read_clip(path)
+    capstone = minimax_h3_video_latent_t(clip.frame_count) - 2
+    with safe_open(path, framework="pt") as source:
+        video = source.get_slice("video")
+        planes = torch.cat(
+            [video[:, :, :1], video[:, :, capstone : capstone + 1]], dim=2
+        )
+    if not torch.isfinite(planes).all():
+        raise ValueError(f"{path}: video latents are not finite")
+    return planes.contiguous()
 
 
 def minimax_h3_check_latents_output(path: str) -> None:
@@ -323,6 +362,7 @@ __all__ = [
     "MINIMAX_H3_LATENTS_FORMAT",
     "MINIMAX_H3_MAX_TIMELINE_FRAMES",
     "minimax_h3_check_latents_output",
+    "minimax_h3_load_anchor",
     "minimax_h3_load_continuation_tail",
     "minimax_h3_resolve_continuation",
     "minimax_h3_save_latents",
