@@ -2255,17 +2255,18 @@ class MiniMaxH3DiTBlock(nn.Module):
     def _takes_peer_partials(self, x: torch.Tensor) -> bool:
         """Whether out_proj and fc2 may hand their two-rank TP partial sums to
         the gate kernels (``staged_partials`` makes the per-call decision)."""
-        # unquantized only: a declined call then runs the forward unchanged
+        # unquantized only: a declined call then runs the forward unchanged.
+        # The layer types come first: a LoRA wrapper has no tp_size.
         return (
             x.is_cuda
             and x.dtype == _BF16_DTYPE
             and self.attn.hybrid is None
-            and self.attn.out_proj.tp_size == 2
             and all(
                 type(layer) is RowParallelLinear
                 and type(layer.quant_method) is UnquantizedLinearMethod
                 for layer in (self.attn.out_proj, self.mlp.fc2)
             )
+            and self.attn.out_proj.tp_size == 2
         )
 
     def _mlp_gated_residual(

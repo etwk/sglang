@@ -694,6 +694,21 @@ def test_cache_dit_preservation_only_makes_first_gate_out_of_place():
         assert run(preserve=True) == [False, True]
 
 
+def test_lora_wrapped_projections_decline_peer_partials():
+    """A LoRA wraps out_proj and fc2 in layers without ``tp_size``; the block
+    must decline the two-rank partial-sum path for them, not fail."""
+
+    class LoRAWrapped:  # like RowParallelLinearWithLoRA: no tp_size
+        quant_method = UnquantizedLinearMethod()
+
+    block = MiniMaxH3DiTBlock.__new__(MiniMaxH3DiTBlock)
+    torch.nn.Module.__init__(block)
+    block.attn = SimpleNamespace(hybrid=None, out_proj=LoRAWrapped())
+    block.mlp = SimpleNamespace(fc2=LoRAWrapped())
+    x = SimpleNamespace(is_cuda=True, dtype=torch.bfloat16)
+    assert block._takes_peer_partials(x) is False
+
+
 def test_cache_dit_input_preservation_toggles_every_block():
     model = MiniMaxH3DiTModel.__new__(MiniMaxH3DiTModel)
     torch.nn.Module.__init__(model)
