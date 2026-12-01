@@ -25,9 +25,9 @@ from __future__ import annotations
 
 import os
 import tempfile
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, TypeVar
 
 import torch
 
@@ -50,6 +50,35 @@ MINIMAX_H3_MAX_TIMELINE_FRAMES = minimax_h3_align_frame_count(
 _VIDEO_CHANNELS = 24
 _AUDIO_CHANNELS = 2
 _AUDIO_LATENT_DIM = 32
+_T = TypeVar("_T")
+
+
+def minimax_h3_on_replica_rank0(what: str, fn: Callable[[], _T]) -> _T:
+    """Run ``fn`` on replica rank 0 alone and give every rank its result.
+
+    Latents files belong to replica rank 0, which writes the outputs; the other
+    ranks may not see its filesystem, so they never open them. A failure on
+    rank 0 fails every rank, so none is left waiting for it in a collective.
+    """
+    from sglang.multimodal_gen.runtime.distributed import (
+        get_replica_group,
+        model_parallel_is_initialized,
+    )
+
+    group = get_replica_group() if model_parallel_is_initialized() else None
+    result, error, exception = None, None, None
+    if group is None or group.rank_in_group == 0:
+        try:
+            result = fn()
+        except Exception as exc:
+            exception, error = exc, f"{type(exc).__name__}: {exc}"
+    if group is not None:
+        error, result = group.broadcast_object((error, result), src=0)
+    if exception is not None:
+        raise exception
+    if error is not None:
+        raise RuntimeError(f"MiniMax H3 {what} failed on replica rank 0: {error}")
+    return result
 
 
 def minimax_h3_validate_latents_path(value: Any, path: str) -> str:

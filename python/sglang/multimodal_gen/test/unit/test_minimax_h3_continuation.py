@@ -18,6 +18,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.m
     MINIMAX_H3_MAX_TIMELINE_FRAMES,
     minimax_h3_check_latents_output,
     minimax_h3_load_continuation_tail,
+    minimax_h3_on_replica_rank0,
     minimax_h3_resolve_continuation,
     minimax_h3_save_latents,
 )
@@ -352,37 +353,59 @@ def test_a_file_without_the_format_tag_is_not_read(tmp_path):
 
 
 class _Replica:
-    """A two-rank replica group as one rank sees it; rank 0's broadcast wins."""
+    """A replica group as one rank sees it: rank 0's broadcast reaches every rank."""
 
-    def __init__(self, rank: int, owner_message: str | None):
-        self.rank_in_group, self.owner_message, self.sent = rank, owner_message, []
+    def __init__(self, rank: int, from_rank0=(None, None)):
+        self.rank_in_group, self.from_rank0, self.sent = rank, from_rank0, []
 
     def broadcast_object(self, obj, src):
+        assert src == 0
         self.sent.append(obj)
-        return obj if self.rank_in_group == src else self.owner_message
+        return obj if self.rank_in_group == 0 else self.from_rank0
 
 
-@pytest.mark.parametrize(
-    ("rank", "taken", "raised"),
-    [
-        (0, False, None),  # rank 0 writes, and tells the replica it did
-        (0, True, FileExistsError),  # rank 0's own error
-        (1, True, RuntimeError),  # a peer learns of it instead of waiting
-    ],
-)
-def test_the_latents_save_fails_every_rank_or_none(
-    tmp_path, monkeypatch, rank, taken, raised
+def _on_replica(monkeypatch, group: _Replica) -> None:
+    from sglang.multimodal_gen.runtime import distributed
+
+    monkeypatch.setattr(distributed, "model_parallel_is_initialized", lambda: True)
+    monkeypatch.setattr(distributed, "get_replica_group", lambda: group)
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+@pytest.mark.parametrize("rank0_fails", [False, True])
+def test_only_replica_rank0_touches_the_file_and_every_rank_shares_the_outcome(
+    monkeypatch, rank, rank0_fails
 ):
-    from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.stages import (
-        decoding as decoding_stage,
+    """The other ranks may not see rank 0's filesystem, and a failure on rank 0
+    must reach them rather than leave them waiting in a collective."""
+    calls = []
+
+    def touch():
+        calls.append(rank)
+        if rank0_fails:
+            raise FileExistsError("taken")
+        return "tail"
+
+    from_rank0 = ("FileExistsError: taken", None) if rank0_fails else (None, "tail")
+    group = _Replica(rank, from_rank0)
+    _on_replica(monkeypatch, group)
+    if rank0_fails:
+        with pytest.raises(
+            FileExistsError if rank == 0 else RuntimeError, match="taken"
+        ):
+            minimax_h3_on_replica_rank0("latents save", touch)
+    else:
+        assert minimax_h3_on_replica_rank0("latents save", touch) == "tail"
+    assert calls == ([0] if rank == 0 else [])
+    assert group.sent == [from_rank0 if rank == 0 else (None, None)]
+
+
+def test_replica_rank0_saves_the_latents_a_continuation_reads(tmp_path, monkeypatch):
+    from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.stages.decoding import (
+        MiniMaxH3DecodingStage,
     )
 
     path = tmp_path / "clip.safetensors"
-    if taken:
-        path.write_bytes(b"x")
-    group = _Replica(rank, "FileExistsError: taken" if taken else None)
-    monkeypatch.setattr(decoding_stage, "model_parallel_is_initialized", lambda: True)
-    monkeypatch.setattr(decoding_stage, "get_replica_group", lambda: group)
     plan = minimax_h3_resolve_plan(
         minimax_h3_validate_canonical_request(
             task="t2va", prompt="p", conditions=[], target=T2VA_TARGET
@@ -393,26 +416,49 @@ def test_the_latents_save_fails_every_rank_or_none(
         extra={MINIMAX_H3_RESOLVED_PLAN_EXTRA_KEY: plan},
     )
     video, audio = _clip(0, plan.shape["frame_count"])
-    save = decoding_stage.MiniMaxH3DecodingStage._save_latents
-    if raised is None:
-        save(batch, video, audio)
-        assert torch.equal(
-            minimax_h3_load_continuation_tail(
-                minimax_h3_resolve_continuation(
-                    {"latents": str(path), "overlap_frames": 22},
-                    frame_count=141,
-                    width=96,
-                    height=64,
-                )
-            )[0],
-            video[:, :, -7:],
+    for rank in (1, 0):
+        _on_replica(monkeypatch, _Replica(rank))
+        MiniMaxH3DecodingStage._save_latents(batch, video, audio)
+        assert path.exists() == (rank == 0)
+    tail = minimax_h3_load_continuation_tail(
+        minimax_h3_resolve_continuation(
+            {"latents": str(path), "overlap_frames": 22},
+            frame_count=141,
+            width=96,
+            height=64,
         )
-    else:
-        with pytest.raises(raised):
-            save(batch, video, audio)
-        assert path.read_bytes() == b"x"
-    assert len(group.sent) == 1  # one broadcast on every rank, error or not
-    assert (group.sent[0] is None) == (rank != 0 or not taken)
+    )
+    assert torch.equal(tail[0], video[:, :, -7:])
+
+
+def test_a_peer_rank_takes_the_tail_from_replica_rank0(monkeypatch):
+    """Latent preparation on rank 1 never opens the file: here it does not exist."""
+    from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.stages.latent_preparation import (
+        MiniMaxH3LatentPreparationStage,
+    )
+
+    plan = minimax_h3_resolve_plan(
+        minimax_h3_validate_canonical_request(
+            task="t2va", prompt="p", conditions=[], target=T2VA_TARGET
+        )
+    )
+    plan = msgspec.structs.replace(
+        plan,
+        continuation={
+            "latents": "/nonexistent/a.safetensors",
+            "overlap_frames": 22,
+            "start_frame": 221,
+            "source_start_frame": 0,
+            "source_frame_count": 243,
+        },
+    )
+    tail = _clip(221, 22, h=plan.shape["height"] // 16, w=plan.shape["width"] // 16)
+    _on_replica(monkeypatch, _Replica(1, (None, tail)))
+    batch = SimpleNamespace(extra={})
+    stage = MiniMaxH3LatentPreparationStage.__new__(MiniMaxH3LatentPreparationStage)
+    stage._prepare_denoise_state_from_plan(batch, plan, None)
+    state = batch.extra[MINIMAX_H3_DENOISE_STATE_EXTRA_KEY]
+    assert state["guide_video"] is tail[0] and state["guide_audio"] is tail[1]
 
 
 # ---- the request -----------------------------------------------------------------

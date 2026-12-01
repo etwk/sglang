@@ -157,10 +157,12 @@ class MiniMaxH3LatentPreparationStage(PipelineStage):
         if plan.continuation is not None:
             from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.continuation import (
                 minimax_h3_load_continuation_tail,
+                minimax_h3_on_replica_rank0,
             )
 
-            guide_video, guide_audio = minimax_h3_load_continuation_tail(
-                plan.continuation
+            guide_video, guide_audio = minimax_h3_on_replica_rank0(
+                "continuation load",
+                lambda: minimax_h3_load_continuation_tail(plan.continuation),
             )
             if tuple(guide_video.shape[-2:]) != (latent_h, latent_w):
                 raise ValueError(
