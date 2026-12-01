@@ -260,25 +260,43 @@ def _reject_remote_model_paths(kwargs: dict[str, Any]) -> None:
             )
 
 
-_FILE_OUTPUT_PATH_FIELDS = ("perf_dump_path", "output_path")
+# Request fields that name a file on the server, as key paths into the kwargs.
+# `continuation.latents` is read back from where `save_latents` wrote it.
+_FILE_OUTPUT_PATH_FIELDS = (
+    ("perf_dump_path",),
+    ("output_path",),
+    ("save_latents",),
+    ("continuation", "latents"),
+)
+
+
+def _request_field(kwargs: dict[str, Any], keys: tuple[str, ...]) -> Any:
+    value: Any = kwargs
+    for key in keys:
+        if not isinstance(value, dict):
+            return None
+        value = value.get(key)
+    return value
 
 
 def _validate_file_output_paths(kwargs: dict[str, Any], server_args: Any) -> None:
-    """Contain request-supplied file-output paths under the server output root.
+    """Contain request-supplied file paths under the server output root.
 
     `perf_dump_path`/`output_path` reach code that creates directories and
     atomically overwrites files (e.g. PerformanceLogger.dump_benchmark_report),
-    so a client must not point them at arbitrary locations. The containment
-    root is the operator-configured `server_args.output_path` ("outputs/" by
-    default). When the operator disabled on-disk output (root is None), the
-    only paths the server itself generates are temporary directories, so the
-    system temp dir is the fallback root. `output_file_name` is joined onto
-    the output path by SamplingParams.output_file_path(), so it must be a
-    plain file name and cannot smuggle in a `..` traversal.
+    `save_latents` names a file the server creates, and `continuation.latents`
+    one it reads, so a client must not point them at arbitrary locations. The
+    containment root is the operator-configured `server_args.output_path`
+    ("outputs/" by default). When the operator disabled on-disk output (root is
+    None), the only paths the server itself generates are temporary
+    directories, so the system temp dir is the fallback root. `output_file_name`
+    is joined onto the output path by SamplingParams.output_file_path(), so it
+    must be a plain file name and cannot smuggle in a `..` traversal.
     """
     root = getattr(server_args, "output_path", None) or tempfile.gettempdir()
-    for name in _FILE_OUTPUT_PATH_FIELDS:
-        value = kwargs.get(name)
+    for keys in _FILE_OUTPUT_PATH_FIELDS:
+        name = ".".join(keys)
+        value = _request_field(kwargs, keys)
         if value is None:
             continue
         if not isinstance(value, str) or not value.strip():
