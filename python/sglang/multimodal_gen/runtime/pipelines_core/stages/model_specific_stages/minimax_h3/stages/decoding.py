@@ -649,32 +649,49 @@ class MiniMaxH3DecodingStage(DecodingStage):
     ) -> None:
         """Keep the clip's latents for a later continuation (continuation.py).
 
-        The output rank writes them, as it writes the video.
+        Replica rank 0 writes them, as it writes the video. Its failure fails
+        the request on every rank of the replica, before the decode's
+        collectives would leave the others waiting for it.
         """
         path = getattr(batch.sampling_params, "save_latents", None)
         if path is None:
             return
-        if model_parallel_is_initialized() and get_replica_group().rank_in_group != 0:
-            return
-        from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.continuation import (
-            minimax_h3_save_latents,
-        )
-        from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.resolved_plan import (
-            minimax_h3_plan_from_batch,
-        )
+        replica_group = get_replica_group() if model_parallel_is_initialized() else None
+        owner_exception = None
+        if replica_group is None or replica_group.rank_in_group == 0:
+            from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.continuation import (
+                minimax_h3_save_latents,
+            )
+            from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.resolved_plan import (
+                minimax_h3_plan_from_batch,
+            )
 
-        plan = minimax_h3_plan_from_batch(batch)
-        minimax_h3_save_latents(
-            path,
-            video=video_latent,
-            audio=audio_latent,
-            start_frame=(
-                0
-                if plan.continuation is None
-                else int(plan.continuation["start_frame"])
-            ),
-            frame_count=int(plan.shape["frame_count"]),
-        )
+            try:
+                plan = minimax_h3_plan_from_batch(batch)
+                minimax_h3_save_latents(
+                    path,
+                    video=video_latent,
+                    audio=audio_latent,
+                    start_frame=(
+                        0
+                        if plan.continuation is None
+                        else int(plan.continuation["start_frame"])
+                    ),
+                    frame_count=int(plan.shape["frame_count"]),
+                )
+            except Exception as exc:
+                owner_exception = exc
+        owner_error = None
+        if owner_exception is not None:
+            owner_error = f"{type(owner_exception).__name__}: {owner_exception}"
+        if replica_group is not None:
+            owner_error = replica_group.broadcast_object(owner_error, src=0)
+        if owner_exception is not None:
+            raise owner_exception
+        if owner_error is not None:
+            raise RuntimeError(
+                f"MiniMax H3 latents save failed on rank 0: {owner_error}"
+            )
 
     @torch.no_grad()
     def forward(self, batch: Req, server_args: ServerArgs) -> OutputBatch:

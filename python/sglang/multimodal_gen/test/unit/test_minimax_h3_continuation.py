@@ -335,6 +335,70 @@ def test_a_file_without_the_format_tag_is_not_read(tmp_path):
         )
 
 
+class _Replica:
+    """A two-rank replica group as one rank sees it; rank 0's broadcast wins."""
+
+    def __init__(self, rank: int, owner_message: str | None):
+        self.rank_in_group, self.owner_message, self.sent = rank, owner_message, []
+
+    def broadcast_object(self, obj, src):
+        self.sent.append(obj)
+        return obj if self.rank_in_group == src else self.owner_message
+
+
+@pytest.mark.parametrize(
+    ("rank", "taken", "raised"),
+    [
+        (0, False, None),  # rank 0 writes, and tells the replica it did
+        (0, True, FileExistsError),  # rank 0's own error
+        (1, True, RuntimeError),  # a peer learns of it instead of waiting
+    ],
+)
+def test_the_latents_save_fails_every_rank_or_none(
+    tmp_path, monkeypatch, rank, taken, raised
+):
+    from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.stages import (
+        decoding as decoding_stage,
+    )
+
+    path = tmp_path / "clip.safetensors"
+    if taken:
+        path.write_bytes(b"x")
+    group = _Replica(rank, "FileExistsError: taken" if taken else None)
+    monkeypatch.setattr(decoding_stage, "model_parallel_is_initialized", lambda: True)
+    monkeypatch.setattr(decoding_stage, "get_replica_group", lambda: group)
+    plan = minimax_h3_resolve_plan(
+        minimax_h3_validate_canonical_request(
+            task="t2va", prompt="p", conditions=[], target=T2VA_TARGET
+        )
+    )
+    batch = SimpleNamespace(
+        sampling_params=SimpleNamespace(save_latents=str(path)),
+        extra={MINIMAX_H3_RESOLVED_PLAN_EXTRA_KEY: plan},
+    )
+    video, audio = _clip(0, plan.shape["frame_count"])
+    save = decoding_stage.MiniMaxH3DecodingStage._save_latents
+    if raised is None:
+        save(batch, video, audio)
+        assert torch.equal(
+            minimax_h3_load_continuation_tail(
+                minimax_h3_resolve_continuation(
+                    {"latents": str(path), "overlap_frames": 22},
+                    frame_count=141,
+                    width=96,
+                    height=64,
+                )
+            )[0],
+            video[:, :, -7:],
+        )
+    else:
+        with pytest.raises(raised):
+            save(batch, video, audio)
+        assert path.read_bytes() == b"x"
+    assert len(group.sent) == 1  # one broadcast on every rank, error or not
+    assert (group.sent[0] is None) == (rank != 0 or not taken)
+
+
 # ---- the request -----------------------------------------------------------------
 
 
