@@ -981,6 +981,12 @@ def _minimax_h3_group_attend(
 _COLLECTIVE_PIPELINED_ATTENTION_BACKENDS = (AttentionBackendEnum.AITER,)
 # packed kernels that return the softmax LSE the ring merge needs
 _RING_ATTENTION_BACKENDS = (AttentionBackendEnum.FA, AttentionBackendEnum.AITER)
+# dense backends whose forward(..., return_softmax_lse=True) the keystone
+# balance has run on (the dynamic one takes its LSE from FlashAttention)
+_KEYSTONE_BALANCE_BACKENDS = (
+    AttentionBackendEnum.FA,
+    AttentionBackendEnum.DYNAMIC_CUDNN_SDPA,
+)
 
 
 def _minimax_h3_collective_pipelined_attention(
@@ -1772,6 +1778,11 @@ class MiniMaxH3Attention(nn.Module):
     ) -> torch.Tensor:
         """q/k/v [T, heads, head_dim] -> attention output [T, heads * head_dim]."""
         total = x.shape[0]
+        balance = minimax_h3_keystone_balance_for(self._block_index)
+        if balance is not None and (ulysses_active or ring_active):
+            raise NotImplementedError(
+                "the keystone balance runs on single-rank attention only"
+            )
         if rope_cache is None:
             q, k = _apply_qk_norm(
                 q,
@@ -1829,13 +1840,14 @@ class MiniMaxH3Attention(nn.Module):
             gate_flat, _ = self.to_gate_compress(x)
             gate_compress = gate_flat.view(total, self.num_heads, self.head_dim)
 
-        balance = minimax_h3_keystone_balance_for(self._block_index)
         if balance is not None:
-            if ulysses_active or ring_active or gate_compress is not None:
-                raise NotImplementedError(
-                    "the keystone balance runs on dense single-rank attention only"
-                )
             _minimax_h3_bind_attention_backend(self, q.dtype)
+            if self._attention_backend_enum not in _KEYSTONE_BALANCE_BACKENDS:
+                raise NotImplementedError(
+                    "the keystone balance needs a dense backend that returns the "
+                    f"softmax LSE ({', '.join(b.name for b in _KEYSTONE_BALANCE_BACKENDS)}), "
+                    f"not {self._attention_backend_enum}"
+                )
             if cu_seqlens_host == ():
                 cu_seqlens_host, _ = _live_attention_bounds()
             bounds = (

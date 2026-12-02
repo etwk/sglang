@@ -6,7 +6,7 @@ single-branch execution, and payload validation.
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import replace
 from functools import partial
@@ -990,9 +990,24 @@ class MiniMaxH3DenoisingStage(DenoisingStage):
                 minimax_h3_keystone_balance,
             )
 
+            # what replays or skips the attention the balance runs in
+            forward_shortcuts = [
+                name
+                for name, active in (
+                    (
+                        "breakable CUDA graphs",
+                        server_args.enable_breakable_cuda_graph,
+                    ),
+                    ("Cache-DiT", self._cache_dit_enabled),
+                    ("Spectrum", batch.sampling_params.enable_spectrum),
+                )
+                if active
+            ]
             with (
                 maybe_nvtx_range("denoising_loop", self.current_use_nvtx),
-                minimax_h3_keystone_balance(_keystone_balance(ctx, positive, model)),
+                minimax_h3_keystone_balance(
+                    _keystone_balance(ctx, positive, model, forward_shortcuts)
+                ),
                 self.progress_bar(
                     total=len(sigmas_video) - 1,
                     batch=batch,
@@ -1546,10 +1561,16 @@ def _append_latent_guide(ctx: _FullLoopContext) -> None:
     ctx.include_cond = True
 
 
-def _keystone_balance(ctx: _FullLoopContext, positive: Any, model: Any):
+def _keystone_balance(
+    ctx: _FullLoopContext,
+    positive: Any,
+    model: Any,
+    forward_shortcuts: Sequence[str],
+):
     """The keystone balance a re-anchored window asks for (continuation.
     keystone_balance), over the packed rows of its guide, or None. Its blocks
-    must exist in ``model``, the DiT.
+    must exist in ``model``, the DiT, which must run every block's attention
+    in every step: no ``forward_shortcuts``.
 
     The guide's video rows are the last condition rows but for a capstone's,
     plane by plane; the keystone is its first plane."""
@@ -1564,6 +1585,11 @@ def _keystone_balance(ctx: _FullLoopContext, positive: Any, model: Any):
         or continuation.get("keystone_balance") is None
     ):
         return None
+    if forward_shortcuts:
+        raise ValueError(
+            "continuation.keystone_balance needs the DiT's full forward, not "
+            + ", ".join(forward_shortcuts)
+        )
     blocks = frozenset(continuation["keystone_blocks"])
     num_blocks = len(model.blocks)
     if max(blocks) >= num_blocks:
