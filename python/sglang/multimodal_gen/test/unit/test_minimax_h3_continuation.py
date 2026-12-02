@@ -397,7 +397,9 @@ def test_the_anchor_is_its_clips_first_and_last_single_frame_planes(tmp_path):
     planes = minimax_h3_load_anchor(str(first))
     # 277 frames are 82 planes; plane 80 holds frame 272 alone
     assert torch.equal(planes, video[:, :, [0, 80]])
-    assert torch.equal(minimax_h3_load_anchor(str(first), capstone=False), video[:, :, :1])
+    assert torch.equal(
+        minimax_h3_load_anchor(str(first), capstone=False), video[:, :, :1]
+    )
 
     source = tmp_path / "1.safetensors"
     _save(source, 255, 277)
@@ -898,9 +900,9 @@ def test_a_keystone_only_window_has_no_block_past_the_target():
     positive, g = run.positive, run.positions
     assert int(positive.cond_row_idx.numel()) == 7 * 2 * 3
     assert bool(
-        (g[positive.img_cond_seq_idx, 0] <= g[positive.img_target_seq_idx, 0].max()).all()
+        (
+            g[positive.img_cond_seq_idx, 0] <= g[positive.img_target_seq_idx, 0].max()
+        ).all()
     )
-    _assert_each_step_saw(
-        run, torch.cat([keystone, run.guide_video[:, :, 1:]], dim=2)
-    )
+    _assert_each_step_saw(run, torch.cat([keystone, run.guide_video[:, :, 1:]], dim=2))
     _assert_decoded_from_the_tail(run)

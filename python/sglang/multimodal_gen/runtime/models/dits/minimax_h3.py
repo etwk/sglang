@@ -56,10 +56,6 @@ from sglang.kernels.ops.quantization.mxfp8_swizzled_triton import (
     can_use_mxfp8_swizzled,
 )
 from sglang.multimodal_gen import envs
-from sglang.multimodal_gen.runtime.models.dits.minimax_h3_keystone_balance import (
-    minimax_h3_keystone_balance_for,
-    minimax_h3_keystone_balanced_attention,
-)
 from sglang.multimodal_gen.configs.models.dits.minimax_h3 import (
     MINIMAX_H3_ADALN_MODALITY_NUM,
     MINIMAX_H3_PACKED_SEQUENCE_ALIGNMENT,
@@ -145,6 +141,10 @@ from sglang.multimodal_gen.runtime.models.dits.minimax_h3_adaln_cache import (
 )
 from sglang.multimodal_gen.runtime.models.dits.minimax_h3_adaln_cache import (
     native_adaln_weight_files,
+)
+from sglang.multimodal_gen.runtime.models.dits.minimax_h3_keystone_balance import (
+    minimax_h3_keystone_balance_for,
+    minimax_h3_keystone_balanced_attention,
 )
 from sglang.multimodal_gen.runtime.models.dits.minimax_h3_vdn_attention import (
     MiniMaxH3VDNHybridAttention,

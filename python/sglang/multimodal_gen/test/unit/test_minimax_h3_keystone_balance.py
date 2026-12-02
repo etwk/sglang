@@ -84,7 +84,9 @@ def test_the_keystone_takes_its_balance_of_the_shared_slice():
 
 def test_balance_one_is_plain_attention():
     q, k, v = _qkv(seed=1)
-    out = minimax_h3_keystone_balanced_attention(_Impl(), q, k, v, (0, 40), _balance(1.0))
+    out = minimax_h3_keystone_balanced_attention(
+        _Impl(), q, k, v, (0, 40), _balance(1.0)
+    )
     torch.testing.assert_close(
         out, _Impl().forward(q[None], k[None], v[None], None)[0], rtol=1e-5, atol=1e-5
     )
