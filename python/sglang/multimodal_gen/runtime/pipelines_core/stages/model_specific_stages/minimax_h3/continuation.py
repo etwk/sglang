@@ -144,7 +144,9 @@ def minimax_h3_validate_continuation(value: Any) -> dict[str, Any]:
         if (
             not isinstance(blocks, list)
             or not blocks
-            or any(isinstance(b, bool) or not isinstance(b, int) or b < 0 for b in blocks)
+            or any(
+                isinstance(b, bool) or not isinstance(b, int) or b < 0 for b in blocks
+            )
         ):
             raise ValueError(
                 f"{path}.keystone_blocks must be a non-empty list of block indices"
