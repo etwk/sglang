@@ -81,8 +81,8 @@ def minimax_h3_keystone_balance_for(block_index: int | None):
 
 
 def _attend(impl, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor):
-    """Attention of q over k/v ([T, H, D]) through the layer's backend, as fp32
-    ``([Tq, H, D], log-sum-exp [Tq, H, 1])``."""
+    """Attention of q over k/v ([T, H, D]) through the layer's backend, as
+    ``(out [Tq, H, D], fp32 log-sum-exp [Tq, H, 1])``."""
     out, lse = impl.forward(
         q.unsqueeze(0),
         k.unsqueeze(0).contiguous(),
@@ -95,7 +95,7 @@ def _attend(impl, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor):
         raise RuntimeError(
             f"expected a [1, {heads}, {rows}] log-sum-exp, got {tuple(lse.shape)}"
         )
-    return out[0].float(), lse[0].float().transpose(0, 1).unsqueeze(-1)
+    return out[0], lse[0].float().transpose(0, 1).unsqueeze(-1)
 
 
 def _balanced_segment(
@@ -126,7 +126,10 @@ def _balanced_segment(
             100 * float(p_c.mean()),
             100 * float((p_k + p_c - new_p_k).mean()),
         )
-    return (out + (new_p_k - p_k) * (out_k - out_c)).to(q.dtype)
+    # out + (pK' - pK) * (oK - oC), in one fp32 buffer: at ~90k rows a 768p
+    # window's [T, H, D] is 2.6 GB in fp32
+    shifted = out_k.float().sub_(out_c).mul_(new_p_k - p_k).add_(out)
+    return shifted.to(q.dtype)
 
 
 def minimax_h3_keystone_balanced_attention(
