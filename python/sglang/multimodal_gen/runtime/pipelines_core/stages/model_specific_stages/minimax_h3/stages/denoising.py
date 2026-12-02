@@ -986,8 +986,13 @@ class MiniMaxH3DenoisingStage(DenoisingStage):
                 # same value for the initial and condition noise.
                 seed = 42 if ctx.plan.seed is None else int(ctx.plan.seed)
                 renoise_generator = torch.Generator(device=device).manual_seed(seed)
+            from sglang.multimodal_gen.runtime.models.dits.minimax_h3_keystone_balance import (
+                minimax_h3_keystone_balance,
+            )
+
             with (
                 maybe_nvtx_range("denoising_loop", self.current_use_nvtx),
+                minimax_h3_keystone_balance(_keystone_balance(ctx, positive, model)),
                 self.progress_bar(
                     total=len(sigmas_video) - 1,
                     batch=batch,
@@ -1539,6 +1544,45 @@ def _append_latent_guide(ctx: _FullLoopContext) -> None:
         [rows for rows in (ctx.audio_ref_rows, audio_rows) if rows is not None]
     )
     ctx.include_cond = True
+
+
+def _keystone_balance(ctx: _FullLoopContext, positive: Any, model: Any):
+    """The keystone balance a re-anchored window asks for (continuation.
+    keystone_balance), over the packed rows of its guide, or None. Its blocks
+    must exist in ``model``, the DiT.
+
+    The guide's video rows are the last condition rows but for a capstone's,
+    plane by plane; the keystone is its first plane."""
+    from sglang.multimodal_gen.runtime.models.dits.minimax_h3_keystone_balance import (
+        MiniMaxH3KeystoneBalance,
+    )
+
+    continuation = None if ctx.plan is None else ctx.plan.continuation
+    if (
+        ctx.anchor is None
+        or continuation is None
+        or continuation.get("keystone_balance") is None
+    ):
+        return None
+    blocks = frozenset(continuation["keystone_blocks"])
+    num_blocks = len(model.blocks)
+    if max(blocks) >= num_blocks:
+        raise ValueError(
+            f"continuation.keystone_blocks {sorted(blocks)} name a block past the "
+            f"DiT's {num_blocks}"
+        )
+    frame_rows = (ctx.latent_h // 2) * (ctx.latent_w // 2)
+    capstone_rows = frame_rows * (int(ctx.anchor.shape[2]) - 1)
+    guide_rows = frame_rows * int(ctx.guide[0].shape[2])
+    cond = positive.img_cond_seq_idx
+    end = int(cond.numel()) - capstone_rows
+    guide = cond[end - guide_rows : end]
+    return MiniMaxH3KeystoneBalance(
+        keystone=guide[:frame_rows],
+        context=guide[frame_rows:],
+        balance=float(continuation["keystone_balance"]),
+        blocks=blocks,
+    )
 
 
 def _maybe_prepare_vsa_h3_step_metadata(
