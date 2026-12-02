@@ -56,6 +56,10 @@ from sglang.kernels.ops.quantization.mxfp8_swizzled_triton import (
     can_use_mxfp8_swizzled,
 )
 from sglang.multimodal_gen import envs
+from sglang.multimodal_gen.runtime.models.dits.minimax_h3_keystone_balance import (
+    minimax_h3_keystone_balance_for,
+    minimax_h3_keystone_balanced_attention,
+)
 from sglang.multimodal_gen.configs.models.dits.minimax_h3 import (
     MINIMAX_H3_ADALN_MODALITY_NUM,
     MINIMAX_H3_PACKED_SEQUENCE_ALIGNMENT,
@@ -977,6 +981,12 @@ def _minimax_h3_group_attend(
 _COLLECTIVE_PIPELINED_ATTENTION_BACKENDS = (AttentionBackendEnum.AITER,)
 # packed kernels that return the softmax LSE the ring merge needs
 _RING_ATTENTION_BACKENDS = (AttentionBackendEnum.FA, AttentionBackendEnum.AITER)
+# dense backends whose forward(..., return_softmax_lse=True) the keystone
+# balance has run on (the dynamic one takes its LSE from FlashAttention)
+_KEYSTONE_BALANCE_BACKENDS = (
+    AttentionBackendEnum.FA,
+    AttentionBackendEnum.DYNAMIC_CUDNN_SDPA,
+)
 
 
 def _minimax_h3_collective_pipelined_attention(
@@ -1328,6 +1338,9 @@ _minimax_h3_attention_core_bcg = eager_on_graph(
 
 
 class MiniMaxH3Attention(nn.Module):
+    # the DiT block this attention belongs to, for the keystone balance
+    _block_index: int | None = None
+
     def __init__(
         self,
         arch: MiniMaxH3DiTArchConfig,
@@ -1352,6 +1365,13 @@ class MiniMaxH3Attention(nn.Module):
         self.local_inner_dim = self.num_heads * self.head_dim
         self.softmax_scale = self.head_dim**-0.5
         self.prefix = prefix
+        # a DiT block's attention ("blocks.<i>.attn") takes a keystone balance
+        parts = prefix.split(".")
+        self._block_index = (
+            int(parts[1])
+            if len(parts) == 3 and parts[0] == "blocks" and parts[2] == "attn"
+            else None
+        )
         self._quant_config = quant_config
         self._attention_impl = None
         self._attention_backend_enum: AttentionBackendEnum | None = None
@@ -1758,6 +1778,11 @@ class MiniMaxH3Attention(nn.Module):
     ) -> torch.Tensor:
         """q/k/v [T, heads, head_dim] -> attention output [T, heads * head_dim]."""
         total = x.shape[0]
+        balance = minimax_h3_keystone_balance_for(self._block_index)
+        if balance is not None and (ulysses_active or ring_active):
+            raise NotImplementedError(
+                "the keystone balance runs on single-rank attention only"
+            )
         if rope_cache is None:
             q, k = _apply_qk_norm(
                 q,
@@ -1814,6 +1839,26 @@ class MiniMaxH3Attention(nn.Module):
         ):
             gate_flat, _ = self.to_gate_compress(x)
             gate_compress = gate_flat.view(total, self.num_heads, self.head_dim)
+
+        if balance is not None:
+            _minimax_h3_bind_attention_backend(self, q.dtype)
+            if self._attention_backend_enum not in _KEYSTONE_BALANCE_BACKENDS:
+                raise NotImplementedError(
+                    "the keystone balance needs a dense backend that returns the "
+                    f"softmax LSE ({', '.join(b.name for b in _KEYSTONE_BALANCE_BACKENDS)}), "
+                    f"not {self._attention_backend_enum}"
+                )
+            if cu_seqlens_host == ():
+                cu_seqlens_host, _ = _live_attention_bounds()
+            bounds = (
+                cu_seqlens_host
+                if cu_seqlens_host is not None
+                else tuple(int(item) for item in cu_seqlens.tolist())
+            )
+            out = minimax_h3_keystone_balanced_attention(
+                self._attention_impl, q, k, v, bounds, balance
+            )
+            return out.reshape(total, self.num_heads * self.head_dim)
 
         core_kwargs = dict(
             cu_seqlens=cu_seqlens,

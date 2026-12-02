@@ -6,7 +6,7 @@ single-branch execution, and payload validation.
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import replace
 from functools import partial
@@ -986,8 +986,28 @@ class MiniMaxH3DenoisingStage(DenoisingStage):
                 # same value for the initial and condition noise.
                 seed = 42 if ctx.plan.seed is None else int(ctx.plan.seed)
                 renoise_generator = torch.Generator(device=device).manual_seed(seed)
+            from sglang.multimodal_gen.runtime.models.dits.minimax_h3_keystone_balance import (
+                minimax_h3_keystone_balance,
+            )
+
+            # what replays or skips the attention the balance runs in
+            forward_shortcuts = [
+                name
+                for name, active in (
+                    (
+                        "breakable CUDA graphs",
+                        server_args.enable_breakable_cuda_graph,
+                    ),
+                    ("Cache-DiT", self._cache_dit_enabled),
+                    ("Spectrum", batch.sampling_params.enable_spectrum),
+                )
+                if active
+            ]
             with (
                 maybe_nvtx_range("denoising_loop", self.current_use_nvtx),
+                minimax_h3_keystone_balance(
+                    _keystone_balance(ctx, positive, model, forward_shortcuts)
+                ),
                 self.progress_bar(
                     total=len(sigmas_video) - 1,
                     batch=batch,
@@ -1389,8 +1409,8 @@ class _FullLoopContext:
         # [2,32,A]), and where the window starts on the source's timeline.
         "guide",
         "timeline_start_frame",
-        # A re-anchored continuation's keystone and capstone, [1,24,2,H,W]
-        # (continuation.minimax_h3_load_anchor).
+        # A re-anchored continuation's keystone and capstone, [1,24,2,H,W],
+        # or its keystone alone, [1,24,1,H,W] (continuation.minimax_h3_load_anchor).
         "anchor",
     )
 
@@ -1494,7 +1514,8 @@ def _append_latent_guide(ctx: _FullLoopContext) -> None:
     it, on the block layout and with the task's own DiT.
 
     A re-anchored window conditions on the anchor's keystone in place of the
-    tail's first plane and adds its capstone as a ``latent_anchor`` block. The
+    tail's first plane and, unless it keeps the keystone alone, adds its
+    capstone as a ``latent_anchor`` block. The
     decode still takes the true tail (``_publish_full_loop_outputs``).
     """
     from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.packed_tokens import (
@@ -1517,15 +1538,16 @@ def _append_latent_guide(ctx: _FullLoopContext) -> None:
     if ctx.anchor is not None:
         keystone, capstone = ctx.anchor[:, :, :1], ctx.anchor[:, :, 1:]
         video = torch.cat([keystone, video[:, :, 1:], capstone], dim=2)
-        blocks.append(
-            {
-                "kind": "latent_anchor",
-                "ref_audio_t": 0,
-                "latent_t": 1,
-                "latent_h": ctx.latent_h,
-                "latent_w": ctx.latent_w,
-            }
-        )
+        if capstone.shape[2]:
+            blocks.append(
+                {
+                    "kind": "latent_anchor",
+                    "ref_audio_t": 0,
+                    "latent_t": 1,
+                    "latent_h": ctx.latent_h,
+                    "latent_w": ctx.latent_w,
+                }
+            )
     ctx.condition_blocks = [*(ctx.condition_blocks or ()), *blocks]
     # Patchified plane by plane, so the capstone's rows follow the guide's.
     video_rows = minimax_h3_patchify_video_latent(video, patch_size=[1, 2, 2])
@@ -1537,6 +1559,56 @@ def _append_latent_guide(ctx: _FullLoopContext) -> None:
         [rows for rows in (ctx.audio_ref_rows, audio_rows) if rows is not None]
     )
     ctx.include_cond = True
+
+
+def _keystone_balance(
+    ctx: _FullLoopContext,
+    positive: Any,
+    model: Any,
+    forward_shortcuts: Sequence[str],
+):
+    """The keystone balance a re-anchored window asks for (continuation.
+    keystone_balance), over the packed rows of its guide, or None. Its blocks
+    must exist in ``model``, the DiT, which must run every block's attention
+    in every step: no ``forward_shortcuts``.
+
+    The guide's video rows are the last condition rows but for a capstone's,
+    plane by plane; the keystone is its first plane."""
+    from sglang.multimodal_gen.runtime.models.dits.minimax_h3_keystone_balance import (
+        MiniMaxH3KeystoneBalance,
+    )
+
+    continuation = None if ctx.plan is None else ctx.plan.continuation
+    if (
+        ctx.anchor is None
+        or continuation is None
+        or continuation.get("keystone_balance") is None
+    ):
+        return None
+    if forward_shortcuts:
+        raise ValueError(
+            "continuation.keystone_balance needs the DiT's full forward, not "
+            + ", ".join(forward_shortcuts)
+        )
+    blocks = frozenset(continuation["keystone_blocks"])
+    num_blocks = len(model.blocks)
+    if max(blocks) >= num_blocks:
+        raise ValueError(
+            f"continuation.keystone_blocks {sorted(blocks)} name a block past the "
+            f"DiT's {num_blocks}"
+        )
+    frame_rows = (ctx.latent_h // 2) * (ctx.latent_w // 2)
+    capstone_rows = frame_rows * (int(ctx.anchor.shape[2]) - 1)
+    guide_rows = frame_rows * int(ctx.guide[0].shape[2])
+    cond = positive.img_cond_seq_idx
+    end = int(cond.numel()) - capstone_rows
+    guide = cond[end - guide_rows : end]
+    return MiniMaxH3KeystoneBalance(
+        keystone=guide[:frame_rows],
+        context=guide[frame_rows:],
+        balance=float(continuation["keystone_balance"]),
+        blocks=blocks,
+    )
 
 
 def _maybe_prepare_vsa_h3_step_metadata(

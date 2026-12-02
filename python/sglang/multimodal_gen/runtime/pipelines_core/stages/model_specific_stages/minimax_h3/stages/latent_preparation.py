@@ -167,7 +167,9 @@ class MiniMaxH3LatentPreparationStage(PipelineStage):
                 anchor = continuation.get("anchor")
                 return (
                     minimax_h3_load_continuation_tail(continuation),
-                    None if anchor is None else minimax_h3_load_anchor(anchor),
+                    None
+                    if anchor is None
+                    else minimax_h3_load_anchor(anchor, continuation["capstone"]),
                 )
 
             (guide_video, guide_audio), anchor = minimax_h3_on_replica_rank0(

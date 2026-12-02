@@ -26,11 +26,13 @@ chain's first window, and re-anchors the window to it (Geiru's Keystone and
 Capstone, adapted to the latent guide): the anchor's first plane stands in for
 the tail's first plane, and the first plane of its last 17-frame group sits
 one plane past the window's end. Both only condition the window; neither is
-decoded.
+decoded. ``continuation.capstone: false`` keeps the keystone alone, so the
+window is not drawn toward the anchor's last frame.
 """
 
 from __future__ import annotations
 
+import math
 import os
 import tempfile
 from collections.abc import Callable, Mapping
@@ -39,6 +41,9 @@ from typing import Any, TypeVar
 
 import torch
 
+from sglang.multimodal_gen.runtime.models.dits.minimax_h3_keystone_balance import (
+    MINIMAX_H3_KEYSTONE_BLOCKS,
+)
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.constants import (
     MINIMAX_H3_SUPPORTED_FPS,
 )
@@ -102,13 +107,48 @@ def minimax_h3_validate_continuation(value: Any) -> dict[str, Any]:
     path = "continuation"
     if not isinstance(value, Mapping):
         raise ValueError(f"{path} must be an object")
-    unknown = set(value) - {"latents", "overlap_frames", "anchor"}
+    unknown = set(value) - {
+        "latents",
+        "overlap_frames",
+        "anchor",
+        "capstone",
+        "keystone_balance",
+        "keystone_blocks",
+    }
     if unknown:
         raise ValueError(f"{path} has unknown fields: {sorted(unknown)}")
     latents = minimax_h3_validate_latents_path(value.get("latents"), f"{path}.latents")
     anchor = value.get("anchor")
     if anchor is not None:
         anchor = minimax_h3_validate_latents_path(anchor, f"{path}.anchor")
+    capstone = value.get("capstone", True)
+    if not isinstance(capstone, bool):
+        raise ValueError(f"{path}.capstone must be a boolean")
+    if "capstone" in value and anchor is None:
+        raise ValueError(f"{path}.capstone requires {path}.anchor")
+    balance = value.get("keystone_balance")
+    if balance is not None:
+        if (
+            isinstance(balance, bool)
+            or not isinstance(balance, (int, float))
+            or not math.isfinite(balance)
+            or balance <= 0
+        ):
+            raise ValueError(f"{path}.keystone_balance must be a positive number")
+        if anchor is None:
+            raise ValueError(f"{path}.keystone_balance requires {path}.anchor")
+    blocks = value.get("keystone_blocks")
+    if blocks is not None:
+        if balance is None:
+            raise ValueError(f"{path}.keystone_blocks requires {path}.keystone_balance")
+        if (
+            not isinstance(blocks, list)
+            or not blocks
+            or any(isinstance(b, bool) or not isinstance(b, int) or b < 0 for b in blocks)
+        ):
+            raise ValueError(
+                f"{path}.keystone_blocks must be a non-empty list of block indices"
+            )
     overlap = value.get("overlap_frames")
     if (
         isinstance(overlap, bool)
@@ -123,6 +163,14 @@ def minimax_h3_validate_continuation(value: Any) -> dict[str, Any]:
     validated = {"latents": latents, "overlap_frames": overlap}
     if anchor is not None:
         validated["anchor"] = anchor
+        validated["capstone"] = capstone
+    if balance is not None:
+        validated["keystone_balance"] = float(balance)
+        validated["keystone_blocks"] = (
+            sorted(set(blocks))
+            if blocks is not None
+            else list(MINIMAX_H3_KEYSTONE_BLOCKS)
+        )
     return validated
 
 
@@ -281,8 +329,9 @@ def minimax_h3_load_continuation_tail(
     return video.contiguous(), audio.contiguous()
 
 
-def minimax_h3_load_anchor(path: str) -> torch.Tensor:
-    """The anchor clip's keystone and capstone planes, ``[1, 24, 2, H, W]``.
+def minimax_h3_load_anchor(path: str, capstone: bool = True) -> torch.Tensor:
+    """The anchor clip's keystone and capstone planes, ``[1, 24, 2, H, W]``, or
+    the keystone alone, ``[1, 24, 1, H, W]``, without ``capstone``.
 
     The keystone is the clip's first plane. The capstone is the first plane of
     its last 17-frame group, which on the 17n+5 grid is two planes from the end.
@@ -291,11 +340,13 @@ def minimax_h3_load_anchor(path: str) -> torch.Tensor:
     from safetensors import safe_open
 
     clip = _read_clip(path)
-    capstone = minimax_h3_video_latent_t(clip.frame_count) - 2
+    last = minimax_h3_video_latent_t(clip.frame_count) - 2
     with safe_open(path, framework="pt") as source:
         video = source.get_slice("video")
-        planes = torch.cat(
-            [video[:, :, :1], video[:, :, capstone : capstone + 1]], dim=2
+        planes = (
+            torch.cat([video[:, :, :1], video[:, :, last : last + 1]], dim=2)
+            if capstone
+            else video[:, :, :1]
         )
     if not torch.isfinite(planes).all():
         raise ValueError(f"{path}: video latents are not finite")
